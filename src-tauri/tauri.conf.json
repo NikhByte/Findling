@@ -10,12 +10,35 @@
     "frontendDist": "../ui/dist"
   },
   "app": {
-    "windows": [{ "title": "Findling", "width": 860, "height": 560, "center": true }],
-    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost" }
+    "windows": [
+      {
+        "title": "Findling",
+        "width": 1100,
+        "height": 700,
+        "minWidth": 720,
+        "minHeight": 440,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage"],
-    "icon": ["icons/icon.png"]
+    "targets": [
+      "deb",
+      "appimage"
+    ],
+    "icon": [
+      "icons/icon.png"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "poppler-utils"
+        ]
+      }
+    }
   }
 }

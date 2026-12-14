@@ -1,4 +1,63 @@
 @import 'tailwindcss';
 
-:root { color-scheme: light dark; }
-body { margin: 0; }
+:root {
+  color-scheme: light dark;
+  --bg: #fbfaf8;
+  --panel: #ffffff;
+  --soft: #f2efea;
+  --line: #e7e2da;
+  --ink: #1d1b18;
+  --dim: #7a746b;
+  --accent: #d9480f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161513;
+    --panel: #1e1c1a;
+    --soft: #2a2724;
+    --line: #34302b;
+    --ink: #eeeae3;
+    --dim: #9d968b;
+    --accent: #ff7a3d;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: Ubuntu, Cantarell, system-ui, sans-serif;
+  user-select: none;
+}
+
+.selectable { user-select: text; }
+
+mark {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.hit-box {
+  position: absolute;
+  border: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-radius: 3px;
+  pointer-events: none;
+}
+
+.button {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.button:hover { border-color: var(--accent); }
+.button:disabled { opacity: 0.4; cursor: default; }
+.button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
