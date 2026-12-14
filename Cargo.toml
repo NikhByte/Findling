@@ -1,5 +1,5 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "src-tauri"]
 # The desktop shell needs system WebKit packages; plain `cargo test` skips it.
 default-members = ["crates/core", "crates/cli"]
