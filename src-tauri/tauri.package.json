@@ -1,0 +1,6 @@
+{
+  "bundle": {
+    "targets": ["deb"],
+    "resources": { "models/": "models/", "../THIRD_PARTY.md": "THIRD_PARTY.md", "../LICENSE": "LICENSE" }
+  }
+}
