@@ -6,9 +6,10 @@ edition = "2021"
 [dependencies]
 anyhow = "1"
 dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+oar-ocr = "0.11"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-walkdir = "2"
-
-[dev-dependencies]
+serde_json = "1"
 tempfile = "3"
+walkdir = "2"

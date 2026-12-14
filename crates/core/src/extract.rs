@@ -1,0 +1,209 @@
+//! Turns one file into searchable text, line positions and a thumbnail.
+
+use std::io::Cursor;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use image::{DynamicImage, ImageFormat, ImageReader};
+use serde::{Deserialize, Serialize};
+
+use crate::ocr::Ocr;
+
+const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "html", "htm", "json", "csv"];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+const MAX_PDF_PAGES: usize = 100;
+/// A PDF page with less embedded text than this is treated as a scan.
+const SCAN_THRESHOLD: usize = 40;
+const THUMB_SIZE: u32 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Pdf,
+    Image,
+}
+
+impl Kind {
+    pub fn of(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        if TEXT_EXTENSIONS.contains(&ext.as_str()) {
+            Some(Self::Text)
+        } else if ext == "pdf" {
+            Some(Self::Pdf)
+        } else if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            Some(Self::Image)
+        } else {
+            None
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Pdf => "pdf",
+            Self::Image => "image",
+        }
+    }
+
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            Self::Text => 5 * 1024 * 1024,
+            Self::Pdf => 100 * 1024 * 1024,
+            Self::Image => 30 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextLine {
+    pub text: String,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+#[derive(Debug, Default)]
+pub struct Extracted {
+    pub body: String,
+    /// One entry per page for PDFs, a single one for images, none for text files.
+    pub pages: Vec<Vec<TextLine>>,
+    pub thumb: Option<Vec<u8>>,
+}
+
+pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> {
+    match kind {
+        Kind::Text => Ok(Extracted {
+            body: String::from_utf8_lossy(&std::fs::read(path)?).into_owned(),
+            ..Extracted::default()
+        }),
+        Kind::Image => {
+            let image = open_image(path)?;
+            let lines = ocr.context("text recognition is not available")?.read(image.to_rgb8())?;
+            Ok(Extracted {
+                body: join(std::slice::from_ref(&lines)),
+                thumb: Some(thumbnail(&image)?),
+                pages: vec![lines],
+            })
+        }
+        Kind::Pdf => extract_pdf(path, ocr),
+    }
+}
+
+/// Decodes by content, so a wrongly named file still opens. Limits guard against huge images.
+fn open_image(path: &Path) -> Result<DynamicImage> {
+    Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+}
+
+fn thumbnail(image: &DynamicImage) -> Result<Vec<u8>> {
+    let small = image.thumbnail(THUMB_SIZE, THUMB_SIZE).to_rgb8();
+    let mut out = Cursor::new(Vec::new());
+    small.write_to(&mut out, ImageFormat::Jpeg)?;
+    Ok(out.into_inner())
+}
+
+fn join(pages: &[Vec<TextLine>]) -> String {
+    pages
+        .iter()
+        .flatten()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_pdf(path: &Path, ocr: Option<&Ocr>) -> Result<Extracted> {
+    let output = Command::new("pdftotext")
+        .args(["-bbox-layout", "-enc", "UTF-8", "-l", &MAX_PDF_PAGES.to_string()])
+        .arg(path)
+        .arg("-")
+        .output()
+        .context("pdftotext is not installed (package poppler-utils)")?;
+    if !output.status.success() {
+        bail!("cannot read PDF: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let mut pages = parse_bbox(&String::from_utf8_lossy(&output.stdout));
+    let mut thumb = None;
+    for (i, lines) in pages.iter_mut().enumerate() {
+        let scanned = lines.iter().map(|l| l.text.len()).sum::<usize>() < SCAN_THRESHOLD;
+        if i == 0 {
+            thumb = Some(thumbnail(&DynamicImage::ImageRgb8(render_page(path, 1, 40)?.to_rgb8()))?);
+        }
+        if let (true, Some(ocr)) = (scanned, ocr) {
+            let read = ocr.read(render_page(path, i + 1, 150)?.to_rgb8())?;
+            if !read.is_empty() {
+                *lines = read;
+            }
+        }
+    }
+    Ok(Extracted { body: join(&pages), pages, thumb })
+}
+
+/// Draws one PDF page (counted from 1) to an image.
+pub fn render_page(path: &Path, page: usize, dpi: u32) -> Result<DynamicImage> {
+    let dir = tempfile::tempdir()?;
+    let prefix = dir.path().join("page");
+    let number = page.to_string();
+    let status = Command::new("pdftoppm")
+        .args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &number, "-l", &number])
+        // Keeps an oversized page from filling memory.
+        .args(["-scale-to", &(dpi * 14).to_string()])
+        .arg(path)
+        .arg(&prefix)
+        .status()
+        .context("pdftoppm is not installed (package poppler-utils)")?;
+    if !status.success() {
+        bail!("cannot draw page {page}");
+    }
+    open_image(&prefix.with_extension("png"))
+}
+
+/// Reads the XHTML written by `pdftotext -bbox-layout`, one tag per source line.
+fn parse_bbox(xml: &str) -> Vec<Vec<TextLine>> {
+    let mut pages: Vec<Vec<TextLine>> = Vec::new();
+    let (mut width, mut height) = (1.0, 1.0);
+    let mut current: Option<TextLine> = None;
+    for raw in xml.lines().map(str::trim) {
+        if raw.starts_with("<page ") {
+            width = attribute(raw, "width").unwrap_or(1.0).max(1.0);
+            height = attribute(raw, "height").unwrap_or(1.0).max(1.0);
+            pages.push(Vec::new());
+        } else if raw.starts_with("<line ") {
+            let at = |name, size| attribute(raw, name).map_or(0.0, |v| v / size);
+            current = Some(TextLine {
+                text: String::new(),
+                x0: at("xMin", width),
+                y0: at("yMin", height),
+                x1: at("xMax", width),
+                y1: at("yMax", height),
+            });
+        } else if raw.starts_with("<word ") {
+            let word = raw.split_once('>').and_then(|(_, rest)| rest.rsplit_once('<'));
+            if let (Some(line), Some((word, _))) = (current.as_mut(), word) {
+                if !line.text.is_empty() {
+                    line.text.push(' ');
+                }
+                line.text.push_str(&unescape(word));
+            }
+        } else if raw.starts_with("</line>") {
+            if let (Some(page), Some(line)) = (pages.last_mut(), current.take()) {
+                page.push(line);
+            }
+        }
+    }
+    pages
+}
+
+fn attribute(tag: &str, name: &str) -> Option<f32> {
+    let rest = &tag[tag.find(&format!("{name}=\""))? + name.len() + 2..];
+    rest[..rest.find('"')?].parse().ok()
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
