@@ -18,6 +18,13 @@ pub struct Status {
     pub total: usize,
     pub current: String,
     pub problem: Option<String>,
+    pub paused: bool,
+}
+
+fn is_paused() -> bool {
+    default_db_path()
+        .and_then(|db| Index::open(&db)?.setting("paused"))
+        .is_ok_and(|v| v.as_deref() == Some("true"))
 }
 
 #[derive(Clone)]
@@ -54,6 +61,18 @@ impl Indexer {
             }
             loop {
                 worker.restart.store(false, Ordering::SeqCst);
+                if is_paused() {
+                    {
+                        let mut status = worker.status.lock().unwrap();
+                        status.indexing = false;
+                        status.paused = true;
+                    }
+                    if matches!(woken.recv_timeout(RESCAN), Err(RecvTimeoutError::Disconnected)) {
+                        break;
+                    }
+                    continue;
+                }
+                worker.status.lock().unwrap().paused = false;
                 let result = default_db_path().and_then(|db| {
                     Index::open(&db)?.refresh(engine.as_ref(), &mut |done, total, path| {
                         let mut status = worker.status.lock().unwrap();

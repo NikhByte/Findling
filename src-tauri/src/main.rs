@@ -2,20 +2,27 @@
 
 mod indexer;
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use findling_core::extract::render_page;
-use findling_core::{default_db_path, marks, words, Index, Kind, Mark};
+use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+use findling_core::library::{Counts, Folder};
+use findling_core::{default_db_path, marks, Index, Kind, Mark, Mode, Scope, Sort, WordCount};
 use indexer::{Indexer, Status};
 use serde::Serialize;
-use tauri::{Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 const MAX_PREVIEW_LINES: usize = 3000;
 
 type Reply<T> = Result<T, String>;
+
+struct HasTray(bool);
 
 fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -36,12 +43,40 @@ struct Card {
     kind: String,
     modified: i64,
     snippet: String,
+    terms: Vec<String>,
+    via: Option<String>,
+    similar: usize,
+    score: Option<u8>,
+    counts: Vec<(String, usize)>,
+    matched: usize,
+    total: usize,
     thumb: Option<String>,
 }
 
 #[tauri::command]
-async fn search(query: String) -> Reply<Vec<Card>> {
-    let hits = open_index()?.search(&query, 60).map_err(fail)?;
+async fn search(
+    query: String,
+    kind: Option<String>,
+    folder: Option<String>,
+    sort: String,
+    group: bool,
+    mode: String,
+    partial: bool,
+    limit: usize,
+) -> Reply<Vec<Card>> {
+    let sort = match sort.as_str() {
+        "newest" => Sort::Newest,
+        "oldest" => Sort::Oldest,
+        "name" => Sort::Name,
+        _ => Sort::Best,
+    };
+    let mode = match mode.as_str() {
+        "any" => Mode::Any,
+        "phrase" => Mode::Phrase,
+        _ => Mode::All,
+    };
+    let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
+    let hits = open_index()?.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
     Ok(hits
         .into_iter()
         .map(|h| Card {
@@ -50,6 +85,13 @@ async fn search(query: String) -> Reply<Vec<Card>> {
             kind: h.kind,
             modified: h.modified,
             snippet: h.snippet,
+            terms: h.terms,
+            via: h.via,
+            similar: h.similar,
+            score: h.score,
+            counts: h.counts,
+            matched: h.matched,
+            total: h.total,
             thumb: h.thumb.map(|t| data_url("image/jpeg", &t)),
         })
         .collect())
@@ -59,6 +101,16 @@ async fn search(query: String) -> Reply<Vec<Card>> {
 struct PreviewLine {
     number: usize,
     text: String,
+}
+
+/// A recognised line and where it is, so it can be picked out on the picture.
+#[derive(Serialize)]
+struct LineBox {
+    text: String,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 }
 
 #[derive(Serialize)]
@@ -71,14 +123,17 @@ struct Preview {
     match_pages: Vec<usize>,
     image: Option<String>,
     marks: Vec<Mark>,
+    boxes: Vec<LineBox>,
     lines: Vec<PreviewLine>,
     text: String,
+    size: u64,
+    modified: u64,
 }
 
 #[tauri::command]
-async fn preview(id: i64, query: String, page: Option<usize>) -> Reply<Preview> {
+async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Preview> {
     let file = open_index()?.file(id).map_err(fail)?;
-    let words = words(&query);
+    let words = terms;
     let match_pages: Vec<usize> = file
         .pages
         .iter()
@@ -89,6 +144,14 @@ async fn preview(id: i64, query: String, page: Option<usize>) -> Reply<Preview> 
     let page_count = file.pages.len().max(1);
     let page = page.or_else(|| match_pages.first().copied()).unwrap_or(1).clamp(1, page_count);
     let marks = file.pages.get(page - 1).map(|l| marks(l, &words)).unwrap_or_default();
+
+    let boxes = file
+        .pages
+        .get(page - 1)
+        .into_iter()
+        .flatten()
+        .map(|l| LineBox { text: l.text.clone(), x: l.x0, y: l.y0, w: l.x1 - l.x0, h: l.y1 - l.y0 })
+        .collect();
 
     let image = match file.kind {
         Kind::Text => None,
@@ -126,7 +189,16 @@ async fn preview(id: i64, query: String, page: Option<usize>) -> Reply<Preview> 
             .collect();
     }
 
+    let meta = std::fs::metadata(&file.path).ok();
+    let modified = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+
     Ok(Preview {
+        size: meta.map_or(0, |m| m.len()),
+        modified,
         id,
         path: file.path.to_string_lossy().into_owned(),
         kind: file.kind.name(),
@@ -135,37 +207,269 @@ async fn preview(id: i64, query: String, page: Option<usize>) -> Reply<Preview> 
         match_pages,
         image,
         marks,
+        boxes,
         lines,
         text: file.body,
     })
 }
 
+const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group"];
+
 #[derive(Serialize)]
-struct Library {
+struct Overview {
     roots: Vec<String>,
-    files: usize,
-    failed: usize,
+    folders: Vec<Folder>,
+    excluded: Vec<String>,
+    counts: Counts,
     suggestions: Vec<String>,
+    saved: Vec<String>,
+    settings: HashMap<String, String>,
     status: Status,
+    autostart: bool,
+    index_bytes: u64,
+    data_dir: String,
+    /// Where this app is, for setting up a keyboard shortcut.
+    program: String,
+}
+
+/// How many files contain each typed word, for the chips under the search box.
+#[tauri::command]
+async fn word_counts(query: String, kind: Option<String>, folder: Option<String>) -> Reply<Vec<WordCount>> {
+    let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), ..Scope::default() };
+    open_index()?.word_counts(&query, &scope).map_err(fail)
 }
 
 #[tauri::command]
-async fn library(indexer: State<'_, Indexer>) -> Reply<Library> {
+async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
     let index = open_index()?;
     let roots = index.roots().map_err(fail)?;
     let home = dirs::home_dir().unwrap_or_default();
-    let suggestions = ["Pictures/Screenshots", "Documents", "Downloads"]
+    let suggestions = ["Pictures/Screenshots", "Documents", "Downloads", "Pictures"]
         .iter()
         .map(|d| home.join(d))
-        .filter(|d| d.is_dir())
+        .filter(|d| d.is_dir() && !roots.iter().any(|r| d.starts_with(r)))
         .map(|d| d.to_string_lossy().into_owned())
-        .filter(|d| !roots.contains(d))
         .collect();
-    Ok(Library {
-        files: index.count().map_err(fail)?,
-        failed: index.failed_count().map_err(fail)?,
-        roots, suggestions, status: indexer.status(),
+    let mut settings = HashMap::new();
+    for key in SETTINGS {
+        if let Some(value) = index.setting(key).map_err(fail)? {
+            settings.insert((*key).to_owned(), value);
+        }
+    }
+    let db = default_db_path().map_err(fail)?;
+    Ok(Overview {
+        folders: index.folders().map_err(fail)?,
+        excluded: index.excluded().map_err(fail)?,
+        counts: index.counts().map_err(fail)?,
+        saved: index.saved().map_err(fail)?,
+        roots,
+        suggestions,
+        settings,
+        status: indexer.status(),
+        program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+        autostart: autostart_file().is_some_and(|f| f.is_file()),
+        index_bytes: std::fs::metadata(&db).map_or(0, |m| m.len()),
+        data_dir: db.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
     })
+}
+
+#[tauri::command]
+async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) -> Reply<()> {
+    if !SETTINGS.contains(&key.as_str()) {
+        return Err("unknown setting".into());
+    }
+    open_index()?.set_setting(&key, &value).map_err(fail)?;
+    if key == "paused" {
+        indexer.rescan();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_excluded(path: String, exclude: bool, indexer: State<'_, Indexer>) -> Reply<()> {
+    open_index()?.set_excluded(&path, exclude).map_err(fail)?;
+    indexer.rescan();
+    Ok(())
+}
+
+/// `reread` reads every file again; `clear` empties the index first.
+#[tauri::command]
+async fn rescan(reread: bool, clear: bool, indexer: State<'_, Indexer>) -> Reply<()> {
+    let mut index = open_index()?;
+    if clear {
+        index.clear().map_err(fail)?;
+    } else if reread {
+        index.reread_all().map_err(fail)?;
+    }
+    indexer.rescan();
+    Ok(())
+}
+
+/// A larger picture than the list's, made on demand for the grid.
+#[tauri::command]
+async fn thumbnail(id: i64) -> Reply<String> {
+    let file = open_index()?.file(id).map_err(fail)?;
+    let picture = match file.kind {
+        Kind::Image => image::ImageReader::open(&file.path)
+            .map_err(fail)?
+            .with_guessed_format()
+            .map_err(fail)?
+            .decode()
+            .map_err(fail)?,
+        Kind::Pdf => render_page(&file.path, 1, 50).map_err(fail)?,
+        Kind::Text => return Err("text files have no picture".into()),
+    };
+    let mut jpeg = Cursor::new(Vec::new());
+    picture
+        .thumbnail(360, 360)
+        .to_rgb8()
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .map_err(fail)?;
+    Ok(data_url("image/jpeg", jpeg.get_ref()))
+}
+
+#[derive(Serialize)]
+struct Crop {
+    image: String,
+    /// Where the matches fall in the cropped picture, as fractions.
+    marks: Vec<Mark>,
+}
+
+/// The part of a picture or PDF page around the first match, for the result list.
+#[tauri::command]
+async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
+    let file = open_index()?.file(id).map_err(fail)?;
+    let (page, found) = file
+        .pages
+        .iter()
+        .enumerate()
+        .find_map(|(i, lines)| {
+            let found = marks(lines, &terms);
+            (!found.is_empty()).then_some((i + 1, found))
+        })
+        .ok_or("nothing to show")?;
+    let picture = match file.kind {
+        Kind::Image => image::ImageReader::open(&file.path)
+            .map_err(fail)?
+            .with_guessed_format()
+            .map_err(fail)?
+            .decode()
+            .map_err(fail)?,
+        Kind::Pdf => render_page(&file.path, page, 100).map_err(fail)?,
+        Kind::Text => return Err("text files have no picture".into()),
+    };
+    let (w, h) = (picture.width() as f32, picture.height() as f32);
+    let (cw, ch) = (w.min(1000.0), h.min(300.0));
+    let first = &found[0];
+    let left = ((first.x + first.w / 2.0) * w - cw / 2.0).clamp(0.0, w - cw);
+    let top = ((first.y + first.h / 2.0) * h - ch / 2.0).clamp(0.0, h - ch);
+    let piece = picture.crop_imm(left as u32, top as u32, cw as u32, ch as u32);
+    let piece = if piece.width() > 720 { piece.resize(720, 720, image::imageops::FilterType::Triangle) } else { piece };
+
+    let inside = found
+        .iter()
+        .filter_map(|m| {
+            let (x0, y0) = ((m.x * w - left) / cw, (m.y * h - top) / ch);
+            let (x1, y1) = (x0 + m.w * w / cw, y0 + m.h * h / ch);
+            (x1 > 0.0 && x0 < 1.0 && y1 > 0.0 && y0 < 1.0).then(|| Mark {
+                term: m.term,
+                x: x0.max(0.0),
+                y: y0.max(0.0),
+                w: x1.min(1.0) - x0.max(0.0),
+                h: y1.min(1.0) - y0.max(0.0),
+            })
+        })
+        .collect();
+    let mut jpeg = Cursor::new(Vec::new());
+    piece.to_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).map_err(fail)?;
+    Ok(Crop { image: data_url("image/jpeg", jpeg.get_ref()), marks: inside })
+}
+
+/// Brings a trashed file back to where it was.
+#[tauri::command]
+async fn undo_trash(path: String) -> Reply<()> {
+    use trash::os_limited::{list, restore_all};
+    let mut found: Vec<_> = list().map_err(fail)?.into_iter().filter(|i| i.original_path().to_string_lossy() == path).collect();
+    found.sort_by_key(|i| i.time_deleted);
+    let newest = found.pop().ok_or("it is no longer in the trash")?;
+    restore_all([newest]).map_err(fail)
+}
+
+/// Puts the picture, or a PDF page, on the clipboard. The web view cannot do this itself.
+#[tauri::command]
+async fn copy_image(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
+    let file = open_index()?.file(id).map_err(fail)?;
+    let picture = match file.kind {
+        Kind::Image => image::ImageReader::open(&file.path)
+            .map_err(fail)?
+            .with_guessed_format()
+            .map_err(fail)?
+            .decode()
+            .map_err(fail)?,
+        Kind::Pdf => render_page(&file.path, page.max(1), 150).map_err(fail)?,
+        Kind::Text => return Err("text files have no picture".into()),
+    };
+    let rgba = picture.into_rgba8();
+    let (width, height) = (rgba.width() as i32, rgba.height() as i32);
+    let bytes = rgba.into_raw();
+    // The clipboard belongs to the window's thread.
+    app.run_on_main_thread(move || {
+        let pixels = Pixbuf::from_mut_slice(bytes, Colorspace::Rgb, true, 8, width, height, width * 4);
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        clipboard.set_image(&pixels);
+        clipboard.store();
+    })
+    .map_err(fail)
+}
+
+/// Moves an indexed file to the desktop's trash, from where it can be restored.
+#[tauri::command]
+async fn trash_item(id: i64) -> Reply<()> {
+    let mut index = open_index()?;
+    let file = index.file(id).map_err(fail)?;
+    trash::delete(&file.path).map_err(fail)?;
+    index.forget(id).map_err(fail)
+}
+
+#[tauri::command]
+async fn open_path(path: String) -> Reply<()> {
+    // Only the places the app itself shows: its data folder and added folders.
+    let index = open_index()?;
+    let target = Path::new(&path);
+    let data = default_db_path().map_err(fail)?;
+    let allowed = data.parent() == Some(target)
+        || index.roots().map_err(fail)?.iter().any(|r| target.starts_with(r) && target.is_dir());
+    if !allowed {
+        return Err("not one of your folders".into());
+    }
+    xdg_open(target)
+}
+
+fn autostart_file() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("autostart").join("findling.desktop"))
+}
+
+#[tauri::command]
+async fn set_autostart(on: bool) -> Reply<()> {
+    let file = autostart_file().ok_or("no configuration folder")?;
+    if !on {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
+            _ => Ok(()),
+        };
+    }
+    let exe = std::env::current_exe().map_err(fail)?;
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Findling\nExec=\"{}\" --hidden\nTerminal=false\n",
+        exe.display()
+    );
+    std::fs::create_dir_all(file.parent().ok_or("no configuration folder")?).map_err(fail)?;
+    std::fs::write(file, entry).map_err(fail)
+}
+
+#[tauri::command]
+async fn set_saved(query: String, keep: bool) -> Reply<()> {
+    open_index()?.set_saved(&query, keep).map_err(fail)
 }
 
 /// Adds what it can and reports the rest.
@@ -227,28 +531,82 @@ fn close_window(window: tauri::Window) -> Reply<()> {
     window.close().map_err(fail)
 }
 
+fn show(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setting(key: &str) -> Option<String> {
+    open_index().ok()?.setting(key).ok()?
+}
+
+/// The tray icon keeps Findling reachable while its window is closed.
+fn add_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Findling", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", "Pause or resume reading", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let mut tray = TrayIconBuilder::new()
+        .menu(&Menu::with_items(app, &[&open, &pause, &quit])?)
+        .tooltip("Findling")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show(app),
+            "pause" => {
+                let next = if setting("paused").as_deref() == Some("true") { "false" } else { "true" };
+                if let Ok(index) = open_index() {
+                    let _ = index.set_setting("paused", next);
+                    app.state::<Indexer>().rescan();
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         // Running the command again shows the window, or closes it if it is in front.
         // Bind it to a desktop shortcut.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                if window.is_focused().unwrap_or(false) {
+            match app.get_webview_window("main") {
+                Some(window) if window.is_focused().unwrap_or(false) => {
                     let _ = window.minimize();
-                } else {
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
                 }
+                _ => show(app),
             }
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let bundled = app.path().resource_dir().ok().map(|d| d.join("models"));
             app.manage(Indexer::start(bundled));
+            // Without a tray the app still works; closing then quits.
+            let tray = add_tray(app).is_ok();
+            app.manage(HasTray(tray));
+            if tray && std::env::args().any(|a| a == "--hidden") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<HasTray>().0 && setting("close_to_tray").as_deref() == Some("true") {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            search, preview, library, add_paths, pick, remove_root, open_item, close_window
+            search, preview, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Findling");

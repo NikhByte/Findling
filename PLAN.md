@@ -66,6 +66,43 @@ Never changes or deletes your files.
 - `has:link`, `has:email`, `has:secret`; QR codes
 - Copy a passage with its source (file and page)
 
+### v0.4.0: search you can see and steer (built; page thumbnails for PDFs and drag-to-pan were left out)
+
+Findings from using 0.3.0 on real files: results are small, image previews are cropped or tiny,
+relevance is invisible, and there are no controls for combining words. Multiple words already
+need to all match (checked: a file must contain every word), but nothing says so.
+
+**A. Results that show what matched**
+- Match crop: for an image or PDF page, the result shows the region around the first match,
+  with the word highlighted, instead of a 48 px thumbnail of the whole page.
+- Three densities (compact, comfortable, large) and a draggable divider between list and preview.
+- Grid shows whole pictures (no cropping), with a tile size slider and the match crop on hover.
+- Preview opens fitted to width, with fit height, zoom, drag to pan, next/previous match
+  (n and N), and page thumbnails for PDFs.
+
+**B. Relevance you can read**
+- A match percentage on every result, scaled against the best hit, with a tooltip saying why.
+- Filter chips: Strong (70% and up), Good (40% and up), Any.
+- "Why it matched" line: each word with its count in that file, for example `invoice x3, kettle x1`.
+
+**C. Several keywords**
+- Words become chips, each with its own count, plus the overlap: `invoice 312, kettle 40, both 12`.
+- Mode control: All words (default), Any word, Exact phrase.
+- Operators: `"exact phrase"`, `a OR b`, `-excluded`, `near:3` (words within 3 of each other).
+- "Also show files with some of the words", ranked by how many matched (2 of 3 words).
+- Each word gets its own highlight colour in list and preview.
+
+**D. A real filter bar**
+- Controls instead of typed filters: type, date range, folder, size, page count, and
+  has link / email / secret / QR. Active filters show as removable chips; typed ones still work.
+
+**E. Polish**
+- Result count and time, loading placeholders, better empty states ("no match, try these"),
+  remembered window layout, first-run tips.
+
+Order: A, then C and B together (they share the matching code), then D, then E.
+Each ends in an installed build to try before moving on.
+
 ### Later
 Windows and macOS builds, Word files, Hindi and other scripts, search by picture content.
 

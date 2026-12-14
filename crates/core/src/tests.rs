@@ -135,7 +135,183 @@ fn reads_pdf_text_and_marks_the_match() {
     assert_eq!(hit.kind, "pdf");
     assert!(hit.thumb.is_some());
     let file = index.file(hit.id).unwrap();
-    let marks = marks(&file.pages[0], &words("budg"));
+    let marks = marks(&file.pages[0], &["budg".to_owned()]);
     assert_eq!(marks.len(), 1);
     assert!(marks[0].x > 0.1 && marks[0].x < 0.6 && marks[0].y < 0.2 && marks[0].w > 0.0);
+}
+
+#[test]
+fn filters_by_type_and_folder() {
+    let (_tmp, docs, mut index) = setup();
+    fs::create_dir(docs.join("Bills")).unwrap();
+    fs::write(docs.join("Bills/power.txt"), "electricity 2026").unwrap();
+    fs::write(docs.join("note.txt"), "electricity cut").unwrap();
+    refresh(&mut index);
+
+    assert_eq!(names(&index, "electricity in:bil"), ["power.txt"]);
+    assert_eq!(names(&index, "electricity type:pdf"), Vec::<String>::new());
+    assert_eq!(names(&index, "type:text date:today").len(), 2);
+    assert!(names(&index, "before:2001").is_empty());
+}
+
+#[test]
+fn falls_back_to_related_and_near_words() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "Electricity bill for the flat").unwrap();
+    fs::write(docs.join("b.txt"), "A billion reasons").unwrap();
+    refresh(&mut index);
+
+    let hits = index.search("invoice", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].via.as_deref(), Some("bill"));
+
+    let hits = index.search("electrcity", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].terms, ["electricity"]);
+
+    assert!(index.search("electricity", 10).unwrap()[0].via.is_none());
+}
+
+#[test]
+fn builds_the_word_list_for_an_older_index_and_keeps_searches() {
+    let (tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "quarterly statement").unwrap();
+    refresh(&mut index);
+    index.db.execute_batch("DELETE FROM vocab; PRAGMA user_version = 0;").unwrap();
+    drop(index);
+
+    let index = Index::open(&tmp.path().join("db/index.db")).unwrap();
+    assert_eq!(names(&index, "statment"), ["a.txt"]);
+    index.set_saved("statement type:pdf", true).unwrap();
+    index.set_saved("statement type:pdf", true).unwrap();
+    assert_eq!(index.saved().unwrap(), ["statement type:pdf"]);
+    index.set_saved("statement type:pdf", false).unwrap();
+    assert!(index.saved().unwrap().is_empty());
+}
+
+#[test]
+fn lists_folders_scopes_searches_and_excludes() {
+    let (_tmp, docs, mut index) = setup();
+    fs::create_dir_all(docs.join("work/2026")).unwrap();
+    fs::write(docs.join("work/2026/a.txt"), "report see https://example.com mail me@example.com").unwrap();
+    fs::write(docs.join("work-old.txt"), "report").unwrap();
+    refresh(&mut index);
+
+    let folders = index.folders().unwrap();
+    let shape: Vec<(&str, usize, usize, bool)> =
+        folders.iter().map(|f| (f.name.as_str(), f.depth, f.count, f.has_children)).collect();
+    assert_eq!(shape, [("docs", 0, 2, true), ("work", 1, 1, true), ("2026", 2, 1, false)]);
+
+    let work = folders[1].path.clone();
+    let scope = Scope { folder: Some(&work), ..Scope::default() };
+    assert_eq!(index.search_in("report", &scope, 10).unwrap().len(), 1);
+    assert_eq!(names(&index, "has:link"), ["a.txt"]);
+    assert_eq!(names(&index, "report has:email"), ["a.txt"]);
+    assert_eq!(index.counts().unwrap().text, 2);
+
+    index.set_excluded(&work, true).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "report"), ["work-old.txt"]);
+    index.set_excluded(&work, false).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "report").len(), 2);
+
+    index.set_setting("theme", "dark").unwrap();
+    index.set_setting("theme", "light").unwrap();
+    assert_eq!(index.setting("theme").unwrap().as_deref(), Some("light"));
+    index.clear().unwrap();
+    assert_eq!(index.counts().unwrap().all, 0);
+    assert_eq!(refresh(&mut index).added, 2);
+}
+
+#[test]
+fn sorts_by_name_and_age_and_narrows_by_kind() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("b.txt"), "report").unwrap();
+    fs::write(docs.join("A.txt"), "report").unwrap();
+    refresh(&mut index);
+
+    let listed = |sort, kind| -> Vec<String> {
+        let scope = Scope { sort, kind, ..Scope::default() };
+        let hits = index.search_in("", &scope, 10).unwrap();
+        hits.iter().map(|h| h.path.rsplit('/').next().unwrap().to_owned()).collect()
+    };
+    assert_eq!(listed(Sort::Name, None), ["A.txt", "b.txt"]);
+    assert_eq!(listed(Sort::Oldest, Some("text")).len(), 2);
+    assert!(listed(Sort::Newest, Some("pdf")).is_empty());
+}
+
+#[test]
+fn recognises_secrets_and_leaves_ordinary_text() {
+    use crate::query::contains_secret;
+    assert!(contains_secret("key: sk-abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(contains_secret("export GITHUB=ghp_abcdefghijklmnopqrstuvwxyz0123"));
+    assert!(contains_secret("aws AKIAABCDEFGHIJKLMNOP"));
+    assert!(contains_secret("-----BEGIN RSA PRIVATE KEY-----"));
+    assert!(contains_secret("DB_PASSWORD = hunter2hunter2"));
+    assert!(contains_secret("token: \"abcd1234efgh\""));
+    assert!(!contains_secret("Reset your password at the link below"));
+    assert!(!contains_secret("the secret: to be kind"));
+    assert!(!contains_secret("a sketch-of-things and sk-short"));
+}
+
+#[test]
+fn combines_several_words() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("both.txt"), "the invoice for the kettle arrived").unwrap();
+    fs::write(docs.join("one.txt"), "an invoice only").unwrap();
+    fs::write(docs.join("other.txt"), "kettle repair and warranty").unwrap();
+    fs::write(docs.join("far.txt"), "invoice a b c d e f g h kettle").unwrap();
+    refresh(&mut index);
+
+    let found = |input: &str, scope: &Scope| -> Vec<String> {
+        let mut names: Vec<String> = index
+            .search_in(input, scope, 20)
+            .unwrap()
+            .iter()
+            .map(|h| h.path.rsplit('/').next().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let plain = Scope::default();
+    assert_eq!(found("invoice kettle", &plain), ["both.txt", "far.txt"]);
+    assert_eq!(found("invoice OR kettle", &plain).len(), 4);
+    assert_eq!(found("invoice -kettle", &plain), ["one.txt"]);
+    assert_eq!(found("invoice kettle near:3", &plain), ["both.txt"]);
+    assert_eq!(found("\"invoice for the kettle\"", &plain), ["both.txt"]);
+    assert_eq!(found("invoice kettle", &Scope { mode: Mode::Any, ..Scope::default() }).len(), 4);
+    assert_eq!(found("invoice for the kettle", &Scope { mode: Mode::Phrase, ..Scope::default() }), ["both.txt"]);
+
+    // Files with only some of the words come after those with all of them.
+    let some = index.search_in("invoice kettle", &Scope { partial: true, ..Scope::default() }, 20).unwrap();
+    assert_eq!(some.len(), 4);
+    assert!(some[..2].iter().all(|h| h.matched == 2));
+    assert!(some[2..].iter().all(|h| h.matched == 1 && h.total == 2));
+
+    // Each result says how often every word appears, and is scored against the best.
+    let hits = index.search("invoice", 20).unwrap();
+    assert!(hits.iter().all(|h| h.counts.iter().any(|(w, n)| w == "invoice" && *n >= 1)));
+    assert_eq!(hits.iter().filter_map(|h| h.score).max(), Some(100));
+    assert!(hits.iter().all(|h| h.score.is_some_and(|s| (1..=100).contains(&s))));
+
+    let counts = index.word_counts("invoice kettle", &plain).unwrap();
+    assert_eq!(counts.iter().map(|c| (c.word.as_str(), c.files)).collect::<Vec<_>>(), [("invoice", 3), ("kettle", 3)]);
+}
+
+#[test]
+fn filters_by_size_pages_and_qr() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("small.txt"), "note tiny").unwrap();
+    fs::write(docs.join("big.txt"), format!("note {}", "x".repeat(3000))).unwrap();
+    fs::write(docs.join("code.txt"), "note\nQR code: https://example.com/q").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "note size:>2kb"), ["big.txt"]);
+    assert_eq!(names(&index, "note size:<1kb").len(), 2);
+    assert_eq!(names(&index, "note has:qr"), ["code.txt"]);
+    // Text files have no pages, so a page limit leaves them out.
+    assert!(names(&index, "note pages:>0").is_empty());
+    assert_eq!(names(&index, "note pages:<1").len(), 3);
+    // An unfinished filter is ignored.
+    assert_eq!(names(&index, "note size:>").len(), 3);
 }

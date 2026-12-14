@@ -81,8 +81,13 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
         Kind::Image => {
             let image = open_image(path)?;
             let lines = ocr.context("text recognition is not available")?.read(image.to_rgb8())?;
+            let mut body = join(std::slice::from_ref(&lines));
+            for code in qr_codes(&image) {
+                body.push_str("\nQR code: ");
+                body.push_str(&code);
+            }
             Ok(Extracted {
-                body: join(std::slice::from_ref(&lines)),
+                body,
                 thumb: Some(thumbnail(&image)?),
                 pages: vec![lines],
             })
@@ -94,6 +99,17 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
 /// Decodes by content, so a wrongly named file still opens. Limits guard against huge images.
 fn open_image(path: &Path) -> Result<DynamicImage> {
     Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+}
+
+/// Whatever QR codes the picture holds, as text.
+fn qr_codes(image: &DynamicImage) -> Vec<String> {
+    let mut prepared = rqrr::PreparedImage::prepare(image.to_luma8());
+    prepared
+        .detect_grids()
+        .iter()
+        .filter_map(|grid| grid.decode().ok())
+        .map(|(_, content)| content)
+        .collect()
 }
 
 fn thumbnail(image: &DynamicImage) -> Result<Vec<u8>> {
