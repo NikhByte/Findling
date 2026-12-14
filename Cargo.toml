@@ -1,5 +1,5 @@
 [workspace]
 resolver = "2"
-members = ["crates/core"]
+members = ["crates/core", "crates/cli"]
 # The desktop shell needs system WebKit packages; plain `cargo test` skips it.
-default-members = ["crates/core"]
+default-members = ["crates/core", "crates/cli"]

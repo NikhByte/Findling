@@ -1,0 +1,12 @@
+[package]
+name = "findling-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "findling"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+findling-core = { path = "../core" }
