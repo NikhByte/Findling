@@ -291,14 +291,36 @@ impl Index {
         }
     }
 
-    /// Paths of pictures that look like the words, best first, with their scores.
-    pub fn pictures(&self, words: &str) -> Result<Vec<(String, f32)>> {
+    /// Pictures that look like the words, best first. Each carries a score relative to the best.
+    pub fn pictures(&self, words: &str) -> Result<Vec<Hit>> {
         let Some(clip) = &self.clip else { return Ok(Vec::new()) };
+        let found = clip.look_like(&self.db, words)?;
+        let best = found.first().map_or(1.0, |f| f.1.max(0.001));
         let mut out = Vec::new();
-        for (id, score) in clip.look_like(&self.db, words)? {
-            if let Ok(path) = self.db.query_row("SELECT path FROM files WHERE id = ?1", [id], |r| r.get::<_, String>(0)) {
-                out.push((path, score));
-            }
+        for (id, score) in found {
+            let row = self.db.query_row(
+                "SELECT path, kind, mtime, thumb FROM files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<Vec<u8>>>(3)?)),
+            );
+            let Ok((path, kind, modified, thumb)) = row else { continue };
+            out.push(Hit {
+                id,
+                path,
+                kind,
+                modified,
+                snippet: String::new(),
+                terms: Vec::new(),
+                via: Some("looks like it".to_owned()),
+                sense: true,
+                similar: 0,
+                score: Some((score / best * 100.0).round().clamp(1.0, 100.0) as u8),
+                counts: Vec::new(),
+                matched: 1,
+                total: 1,
+                look: None,
+                thumb,
+            });
         }
         Ok(out)
     }

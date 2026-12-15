@@ -117,6 +117,22 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           )}
         </Section>
 
+        <Section title="Search pictures by what they show">
+          <Toggle
+            label="Find photos and screenshots by describing them"
+            hint="Typing red car or a whiteboard with diagrams can find pictures that contain no text. A small model runs on this computer; nothing is sent anywhere."
+            on={settings.pictures !== 'off'}
+            onChange={(on) => onSetting('pictures', on ? 'on' : 'off')}
+          />
+          {!overview.status.pictures_ready ? (
+            <p className="text-(--dim)">The picture model is not installed, so pictures are found by their text only. See the README for how to add it.</p>
+          ) : settings.pictures === 'off' ? null : overview.status.pictures_waiting > 0 ? (
+            <p className="text-(--dim)">Looking at your pictures: {overview.status.pictures_waiting.toLocaleString()} to go. Search works meanwhile.</p>
+          ) : (
+            <p className="text-(--dim)">Ready: all pictures have been looked at.</p>
+          )}
+        </Section>
+
         <Section title="Reading speed">
           <div className="flex gap-2">
             {[['gentle', 'Gentle'], ['normal', 'Normal'], ['fast', 'Fast']].map(([id, label]) => (

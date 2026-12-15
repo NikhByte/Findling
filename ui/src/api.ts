@@ -59,8 +59,8 @@ export interface Overview {
   counts: { all: number; image: number; pdf: number; text: number; failed: number };
   suggestions: string[];
   saved: string[];
-  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string };
-  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number };
+  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string };
+  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number };
   autostart: boolean;
   index_bytes: number;
   data_dir: string;

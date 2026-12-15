@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use findling_core::clip::Clip;
 use findling_core::meaning::Meaning;
 use findling_core::{default_db_path, ocr, Index};
 use serde::Serialize;
@@ -32,6 +33,9 @@ pub struct Status {
     /// Words that have a meaning vector, and words still waiting for one.
     pub meaning_done: usize,
     pub meaning_waiting: usize,
+    /// The picture model is installed, and how many pictures still wait for a vector.
+    pub pictures_ready: bool,
+    pub pictures_waiting: usize,
 }
 
 /// Paused by the user, or by the wish to keep reading to when the charger is in.
@@ -51,18 +55,21 @@ pub struct Indexer {
     restart: Arc<AtomicBool>,
     wake: Sender<()>,
     meaning: Arc<OnceLock<Arc<Meaning>>>,
+    clip: Arc<OnceLock<Arc<Clip>>>,
 }
 
 impl Indexer {
     /// `bundled` is where an installed package keeps the recognition models.
     pub fn start(bundled: Option<PathBuf>) -> Self {
         let bundled_meaning = bundled.as_ref().map(|d| d.join("meaning"));
+        let bundled_pictures = bundled.as_ref().map(|d| d.join("pictures"));
         let (wake, woken) = mpsc::channel();
         let indexer = Self {
             status: Arc::default(),
             restart: Arc::default(),
             wake,
             meaning: Arc::default(),
+            clip: Arc::default(),
         };
         let worker = indexer.clone();
         let wake_again = indexer.wake.clone();
@@ -84,6 +91,11 @@ impl Indexer {
             if let Some(model) = meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok()) {
                 let _ = worker.meaning.set(Arc::new(model));
                 worker.status.lock().unwrap().meaning_ready = true;
+            }
+            let picture_dirs = [ocr::models_dir().ok().map(|d| d.join("pictures")), bundled_pictures];
+            if let Some(model) = picture_dirs.into_iter().flatten().find_map(|d| Clip::load(&d).ok()) {
+                let _ = worker.clip.set(Arc::new(model));
+                worker.status.lock().unwrap().pictures_ready = true;
             }
             if let Ok(index) = default_db_path().and_then(|db| Index::open(&db)) {
                 let _ = index.retry_failed();
@@ -156,6 +168,20 @@ impl Indexer {
                             }
                         }
                     }
+                    // Picture vectors, a few at a time, after everything else is done.
+                    if let (Some(clip), false) = (worker.clip.get().cloned(), index.setting("pictures")?.as_deref() == Some("off")) {
+                        index.set_clip(Some(clip));
+                        loop {
+                            let waiting = index.embed_pictures(8)?;
+                            worker.status.lock().unwrap().pictures_waiting = waiting;
+                            if waiting == 0 || worker.restart.load(Ordering::SeqCst) || is_paused() {
+                                break;
+                            }
+                            if rest > 0.0 {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    }
                     Ok(())
                 });
                 {
@@ -185,6 +211,11 @@ impl Indexer {
     /// The loaded meaning model, if one is installed.
     pub fn meaning(&self) -> Option<Arc<Meaning>> {
         self.meaning.get().cloned()
+    }
+
+    /// The loaded picture model, if one is installed.
+    pub fn clip(&self) -> Option<Arc<Clip>> {
+        self.clip.get().cloned()
     }
 
     pub fn status(&self) -> Status {

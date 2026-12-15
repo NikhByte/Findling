@@ -85,7 +85,16 @@ async fn search(
     if index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
         index.set_meaning(indexer.meaning());
     }
-    let hits = index.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
+    let mut hits = index.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
+    // Pictures that look like the words, after the text matches. Only for plain words.
+    let plain = !query.contains(':') && !query.contains('"') && query.trim().chars().count() >= 3;
+    if plain && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
+        if let Some(clip) = indexer.clip() {
+            index.set_clip(Some(clip));
+            let seen: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
+            hits.extend(index.pictures(&query).unwrap_or_default().into_iter().filter(|h| !seen.contains(&h.id)));
+        }
+    }
     Ok(hits
         .into_iter()
         .map(|h| Card {
@@ -230,7 +239,7 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
     })
 }
 
-const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery"];
+const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery", "pictures"];
 
 #[derive(Serialize)]
 struct Overview {
@@ -306,7 +315,7 @@ async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) ->
         return Err("unknown setting".into());
     }
     open_index()?.set_setting(&key, &value).map_err(fail)?;
-    if key == "paused" || key == "include_code" || key == "meaning" {
+    if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" {
         indexer.rescan();
     }
     Ok(())
