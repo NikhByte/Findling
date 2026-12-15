@@ -32,3 +32,12 @@ sha256sum -c <<'SUMS'
 090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f  det.onnx
 6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884  rec.onnx
 SUMS
+
+# Meaning model for "kettle finds teapot": BGE small (English), an 8-bit ONNX export, about 35 MB.
+# It is optional. Without it Findling searches by spelling only.
+meaning="./meaning"   # the script is already inside the models folder
+mkdir -p "$meaning"
+hub="https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main"
+curl -fsSL "$hub/onnx/model_quantized.onnx" -o "$meaning/model.onnx"
+curl -fsSL "$hub/tokenizer.json" -o "$meaning/tokenizer.json"
+echo "meaning model: $(du -h "$meaning/model.onnx" | cut -f1)"

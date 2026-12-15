@@ -45,6 +45,8 @@ struct Card {
     snippet: String,
     terms: Vec<String>,
     via: Option<String>,
+    /// The related word was found by its meaning.
+    sense: bool,
     similar: usize,
     score: Option<u8>,
     counts: Vec<(String, usize)>,
@@ -63,6 +65,7 @@ async fn search(
     mode: String,
     partial: bool,
     limit: usize,
+    indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Card>> {
     let sort = match sort.as_str() {
         "newest" => Sort::Newest,
@@ -76,7 +79,11 @@ async fn search(
         _ => Mode::All,
     };
     let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
-    let hits = open_index()?.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
+    let mut index = open_index()?;
+    if index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
+        index.set_meaning(indexer.meaning());
+    }
+    let hits = index.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
     Ok(hits
         .into_iter()
         .map(|h| Card {
@@ -87,6 +94,7 @@ async fn search(
             snippet: h.snippet,
             terms: h.terms,
             via: h.via,
+            sense: h.sense,
             similar: h.similar,
             score: h.score,
             counts: h.counts,
@@ -213,7 +221,7 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
     })
 }
 
-const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed"];
+const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning"];
 
 #[derive(Serialize)]
 struct Overview {
@@ -289,7 +297,7 @@ async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) ->
         return Err("unknown setting".into());
     }
     open_index()?.set_setting(&key, &value).map_err(fail)?;
-    if key == "paused" || key == "include_code" {
+    if key == "paused" || key == "include_code" || key == "meaning" {
         indexer.rescan();
     }
     Ok(())

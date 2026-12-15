@@ -18,6 +18,7 @@ Version 0.5.0, in development (see [PLAN.md](PLAN.md)). Linux only for now.
 - Click or drag on an image to copy just those lines
 - Filters: `type:pdf`, `type:image`, `type:text`, `in:folder`, `date:week`, `before:2026-03`, `after:aug`
 - With few exact matches, typos, misread characters and related words are tried, and labelled
+- Optional meaning search: a small model on your computer lets `kettle` also find a file that says `teapot`. Each word you type still has to be found, by spelling or by meaning, and results found by meaning are labelled
 - Save searches you use often
 - Sidebar with every indexed folder, file counts and one-click narrowing; leave any subfolder out
 - List or thumbnail grid; sort by best match, date or name
@@ -112,6 +113,9 @@ cargo tauri build --config src-tauri/tauri.package.json
 
 When running a plain build, put `det.onnx`, `rec.onnx` and `dict.txt` in
 `~/.local/share/findling/models/`.
+
+For meaning search, `scripts/get-models.sh` also fetches an English text model into a `meaning` folder next to those
+files (`model.onnx` and `tokenizer.json`). Without it the app searches by spelling only, and Settings says so.
 
 ## Tests
 

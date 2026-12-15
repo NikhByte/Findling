@@ -521,7 +521,7 @@ export default function App() {
                                   </div>
                                 )}
                                 {item.similar > 0 && <div className="truncate text-[11px] text-(--accent)">+{item.similar} near-identical</div>}
-                                {item.via && <div className="truncate text-[11px] text-(--accent)">similar word: {item.via}</div>}
+                                {item.via && <div className="truncate text-[11px] text-(--accent)">{item.sense ? 'by meaning' : 'similar word'}: {item.via}</div>}
                                 <div className="truncate text-[11px] text-(--dim) opacity-80">{shortDate(item.modified)} · {folderName(item.path)}</div>
                               </div>
                             </div>

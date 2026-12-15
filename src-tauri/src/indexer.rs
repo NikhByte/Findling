@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use findling_core::meaning::Meaning;
 use findling_core::{default_db_path, ocr, Index};
 use serde::Serialize;
 
@@ -26,6 +27,11 @@ pub struct Status {
     pub paused: bool,
     /// Seconds left at the recent pace, once there is a pace to go by.
     pub eta: Option<u64>,
+    /// The meaning model is installed and loaded.
+    pub meaning_ready: bool,
+    /// Words that have a meaning vector, and words still waiting for one.
+    pub meaning_done: usize,
+    pub meaning_waiting: usize,
 }
 
 fn is_paused() -> bool {
@@ -39,16 +45,19 @@ pub struct Indexer {
     status: Arc<Mutex<Status>>,
     restart: Arc<AtomicBool>,
     wake: Sender<()>,
+    meaning: Arc<OnceLock<Arc<Meaning>>>,
 }
 
 impl Indexer {
     /// `bundled` is where an installed package keeps the recognition models.
     pub fn start(bundled: Option<PathBuf>) -> Self {
+        let bundled_meaning = bundled.as_ref().map(|d| d.join("meaning"));
         let (wake, woken) = mpsc::channel();
         let indexer = Self {
             status: Arc::default(),
             restart: Arc::default(),
             wake,
+            meaning: Arc::default(),
         };
         let worker = indexer.clone();
         let wake_again = indexer.wake.clone();
@@ -65,6 +74,12 @@ impl Indexer {
             });
             let missing = engine.as_ref().err().map(|e| format!("Images are skipped: {e}"));
             let engine = engine.ok();
+            // The meaning model is optional. Without it, search works by spelling alone.
+            let meaning_dirs = [ocr::models_dir().ok().map(|d| d.join("meaning")), bundled_meaning];
+            if let Some(model) = meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok()) {
+                let _ = worker.meaning.set(Arc::new(model));
+                worker.status.lock().unwrap().meaning_ready = true;
+            }
             if let Ok(index) = default_db_path().and_then(|db| Index::open(&db)) {
                 let _ = index.retry_failed();
             }
@@ -118,6 +133,24 @@ impl Indexer {
                     index.set_setting("skipped", &format!("{},{}", report.skipped_code, report.skipped_projects))?;
                     // Hashes for files read before they existed, a few at a time.
                     while index.backfill_hashes(200)? > 0 && !worker.restart.load(Ordering::SeqCst) {}
+                    // Meaning vectors for new words. Search works meanwhile and improves as this goes.
+                    if let (Some(meaning), false) = (worker.meaning(), index.setting("meaning")?.as_deref() == Some("off")) {
+                        index.set_meaning(Some(meaning));
+                        loop {
+                            let waiting = index.embed_pending(64)?;
+                            let done = index.meaning_progress()?.0;
+                            {
+                                let mut status = worker.status.lock().unwrap();
+                                (status.meaning_done, status.meaning_waiting) = (done, waiting);
+                            }
+                            if waiting == 0 || worker.restart.load(Ordering::SeqCst) || is_paused() {
+                                break;
+                            }
+                            if rest > 0.0 {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    }
                     Ok(())
                 });
                 {
@@ -142,6 +175,11 @@ impl Indexer {
         self.restart.store(true, Ordering::SeqCst);
         self.status.lock().unwrap().indexing = true;
         let _ = self.wake.send(());
+    }
+
+    /// The loaded meaning model, if one is installed.
+    pub fn meaning(&self) -> Option<Arc<Meaning>> {
+        self.meaning.get().cloned()
     }
 
     pub fn status(&self) -> Status {
