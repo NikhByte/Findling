@@ -2,11 +2,13 @@
 
 pub mod extract;
 pub mod library;
+pub mod meaning;
 pub mod ocr;
 pub mod query;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
@@ -16,6 +18,7 @@ use serde::Serialize;
 use walkdir::{DirEntry, WalkDir};
 
 pub use extract::{Kind, TextLine};
+use meaning::Meaning;
 use query::Query;
 use ocr::Ocr;
 
@@ -67,6 +70,8 @@ pub struct Hit {
     pub terms: Vec<String>,
     /// Set when the file matched through a related or near word.
     pub via: Option<String>,
+    /// True when one of those words was found by its meaning, not from the built-in lists.
+    pub sense: bool,
     /// Near-identical screenshots folded into this one.
     pub similar: usize,
     /// Percent of the best result in this search; none when there are no words to rank by.
@@ -176,6 +181,7 @@ pub struct FileInfo {
 
 pub struct Index {
     db: Connection,
+    meaning: Option<Arc<Meaning>>,
 }
 
 pub fn data_dir() -> Result<PathBuf> {
@@ -223,9 +229,10 @@ impl Index {
              CREATE TABLE IF NOT EXISTS saved (query TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS excluded (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;",
+             CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;",
         )?;
-        let mut index = Self { db };
+        let mut index = Self { db, meaning: None };
         // An index made before content hashes existed gets the column.
         let has_hash = index
             .db
@@ -257,6 +264,29 @@ impl Index {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Lets searches also match words by meaning. Without it, only spelling is used.
+    pub fn set_meaning(&mut self, meaning: Option<Arc<Meaning>>) {
+        self.meaning = meaning;
+    }
+
+    /// Gives a batch of words their meaning vectors. Returns how many words are still waiting.
+    pub fn embed_pending(&self, batch: usize) -> Result<usize> {
+        match &self.meaning {
+            Some(meaning) => meaning.embed_pending(&self.db, batch),
+            None => Ok(0),
+        }
+    }
+
+    /// (words with a vector, words still waiting), for the settings page.
+    pub fn meaning_progress(&self) -> Result<(usize, usize)> {
+        let done: i64 = self.db.query_row("SELECT count(*) FROM word_vecs", [], |r| r.get(0))?;
+        let waiting = match &self.meaning {
+            Some(meaning) => meaning.pending(&self.db)?,
+            None => 0,
+        };
+        Ok((done as usize, waiting))
     }
 
     pub fn saved(&self) -> Result<Vec<String>> {
@@ -552,12 +582,13 @@ impl Index {
         }
         let any = query.any || scope.mode == Mode::Any;
         let exact: Vec<Vec<String>> = query.words.iter().map(|w| vec![w.clone()]).collect();
-        let mut hits = self.matching(&query, scope, &exact, any, limit)?;
+        let none = HashSet::new();
+        let mut hits = self.matching(&query, scope, &exact, any, &none, limit)?;
 
         if scope.partial && !any && query.words.len() > 1 {
             let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
             let mut some: Vec<Hit> = self
-                .matching(&query, scope, &exact, true, limit)?
+                .matching(&query, scope, &exact, true, &none, limit)?
                 .into_iter()
                 .filter(|h| !seen.contains(&h.id))
                 .collect();
@@ -572,15 +603,25 @@ impl Index {
         }
 
         let mut choices = exact;
+        let mut sense: HashSet<String> = HashSet::new();
         for (word, options) in query.words.iter().zip(&mut choices) {
             options.extend(query::related(word));
             options.extend(self.near(word)?);
+            if let Some(meaning) = &self.meaning {
+                // A failure here only means no meaning matches; the search itself still works.
+                for found in meaning.similar(&self.db, word).unwrap_or_default() {
+                    if !options.contains(&found) {
+                        sense.insert(found.clone());
+                        options.push(found);
+                    }
+                }
+            }
         }
         if choices.iter().all(|c| c.len() == 1) {
             return Ok(hits);
         }
         let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
-        for hit in self.matching(&query, scope, &choices, any, limit)? {
+        for hit in self.matching(&query, scope, &choices, any, &sense, limit)? {
             if hits.len() < limit && !seen.contains(&hit.id) && hit.via.is_some() {
                 hits.push(hit);
             }
@@ -638,6 +679,7 @@ impl Index {
         scope: &Scope,
         choices: &[Vec<String>],
         any: bool,
+        sense: &HashSet<String>,
         limit: usize,
     ) -> Result<Vec<Hit>> {
         let (mut clauses, mut args) = filters(query, scope);
@@ -733,6 +775,7 @@ impl Index {
                 modified: row.get::<_, i64>(3)? / 1_000_000_000,
                 similar: 0,
                 score: None,
+                sense: via.iter().any(|v| sense.contains(v)),
                 counts,
                 matched,
                 total,

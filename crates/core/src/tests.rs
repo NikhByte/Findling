@@ -347,3 +347,87 @@ fn identical_files_share_their_text_and_hashes_fill_in_later() {
     // Text files are not hashed; pictures and PDFs are, so only the backfill has nothing to do here.
     assert_eq!(index.backfill_hashes(10).unwrap(), 0);
 }
+
+fn stand_in_model() -> Arc<Meaning> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meaning");
+    Arc::new(Meaning::load(&dir).unwrap())
+}
+
+/// Reads every waiting word, a few at a time as the app does.
+fn embed_all(index: &Index) {
+    while index.embed_pending(3).unwrap() > 0 {}
+}
+
+#[test]
+fn the_model_places_words_of_one_topic_close_together() {
+    use meaning::Embedder;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meaning");
+    let model = meaning::Onnx::load(&dir).unwrap();
+    let words: Vec<String> = ["kettle", "teapot", "invoice", "Kettle"].map(String::from).to_vec();
+    let v = model.embed(&words).unwrap();
+    let cos = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+    assert!(cos(&v[0], &v[1]) > 0.8, "kettle and teapot should be close");
+    assert!(cos(&v[0], &v[2]) < 0.3, "kettle and invoice should be far apart");
+    assert!(cos(&v[0], &v[3]) > 0.99, "case does not change the meaning");
+    // One at a time or in a group gives the same vector.
+    let alone = model.embed(&words[1..2]).unwrap();
+    assert!(cos(&v[1], &alone[0]) > 0.99);
+}
+
+#[test]
+fn finds_files_by_meaning_and_each_word_still_has_to_match() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("shelf.txt"), "a teapot on the shelf, and the receipt\n").unwrap();
+    fs::write(docs.join("money.txt"), "invoice due on friday\n").unwrap();
+    fs::write(docs.join("fruit.txt"), "banana bread recipe\n").unwrap();
+    refresh(&mut index);
+
+    // Without the model only the spelling counts.
+    assert!(names(&index, "kettle").is_empty());
+
+    index.set_meaning(Some(stand_in_model()));
+    assert_eq!(index.meaning_progress().unwrap().0, 0);
+    embed_all(&index);
+    assert_eq!(index.meaning_progress().unwrap().1, 0);
+
+    let hits = index.search("kettle", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].path.ends_with("shelf.txt"));
+    assert!(hits[0].sense, "the result says it was found by meaning");
+    assert_eq!(hits[0].via.as_deref(), Some("teapot"));
+
+    // Every typed word must match, by its spelling or by its meaning.
+    assert_eq!(names(&index, "kettle bill"), ["shelf.txt"]);
+    assert_eq!(names(&index, "kettle passport"), Vec::<String>::new());
+    // A word that is really there still matches by itself, and nothing else is pulled in.
+    assert_eq!(names(&index, "banana"), ["fruit.txt"]);
+    assert_eq!(names(&index, "bill"), ["money.txt", "shelf.txt"]);
+}
+
+#[test]
+fn meaning_vectors_are_rebuilt_when_the_model_changes() {
+    struct Fake(&'static str);
+    impl meaning::Embedder for Fake {
+        fn id(&self) -> String {
+            self.0.to_owned()
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "teapot kettle\n").unwrap();
+    refresh(&mut index);
+    index.set_meaning(Some(Arc::new(Meaning::new(Box::new(Fake("one"))))));
+    embed_all(&index);
+    assert_eq!(index.meaning_progress().unwrap(), (2, 0));
+    // New words are picked up without redoing the old ones.
+    fs::write(docs.join("b.txt"), "saucepan\n").unwrap();
+    refresh(&mut index);
+    assert_eq!(index.meaning_progress().unwrap(), (2, 1));
+    embed_all(&index);
+    assert_eq!(index.meaning_progress().unwrap(), (3, 0));
+    // Another model starts the list again.
+    index.set_meaning(Some(Arc::new(Meaning::new(Box::new(Fake("two"))))));
+    assert_eq!(index.embed_pending(1).unwrap(), 2);
+}
