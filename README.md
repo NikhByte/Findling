@@ -15,6 +15,22 @@ First release, v0.1.0 (see [PLAN.md](PLAN.md)). Linux only for now.
 - Search as you type, with partial words; every word has to match
 - Matches are highlighted in the preview. On images and scanned pages the match is boxed
 - Open the file or its folder, copy its text
+- Click or drag on an image to copy just those lines
+- Filters: `type:pdf`, `type:image`, `type:text`, `in:folder`, `date:week`, `before:2026-03`, `after:aug`
+- With few exact matches, typos, misread characters and related words are tried, and labelled
+- Save searches you use often
+- Sidebar with every indexed folder, file counts and one-click narrowing; leave any subfolder out
+- List or thumbnail grid; sort by best match, date or name
+- Copy an image or a path, or move a file to the trash
+- Settings: theme, pause, keep running in the tray, start at sign-in, rebuild the index
+- `has:link`, `has:email` and `has:secret` filters (secrets are a best guess: known key shapes, private keys, "password = value")
+- QR codes in screenshots are read, so their contents are searchable (re-read old images from Settings)
+- Results show the part of the picture around the match; S/M/L sizes, resizable list, grid size slider
+- Several words: all must match. Chips show each word's file count; All / Any / Exact phrase; `"phrase"`, `a OR b`, `-word`, `near:3`
+- Match percentage, a Relevance filter, how often each word appears, a colour per word
+- Filters menu: date, type, size, pages, contains (link, email, key, QR), folder
+- Near-identical screenshots are folded into one result; "≈ Group" turns it off
+- Trash has an Undo; "With source" copies text followed by the file name and page
 - New and changed files are picked up within about 20 seconds while the app is open
 
 ![Searching "4,800" finds the amount on a scanned invoice PDF and boxes it on the page](docs/media/search-scanned-pdf.png)

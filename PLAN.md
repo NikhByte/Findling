@@ -66,6 +66,86 @@ Never changes or deletes your files.
 - `has:link`, `has:email`, `has:secret`; QR codes
 - Copy a passage with its source (file and page)
 
+### v0.4.0: search you can see and steer (built; page thumbnails for PDFs and drag-to-pan were left out)
+
+Findings from using 0.3.0 on real files: results are small, image previews are cropped or tiny,
+relevance is invisible, and there are no controls for combining words. Multiple words already
+need to all match (checked: a file must contain every word), but nothing says so.
+
+**A. Results that show what matched**
+- Match crop: for an image or PDF page, the result shows the region around the first match,
+  with the word highlighted, instead of a 48 px thumbnail of the whole page.
+- Three densities (compact, comfortable, large) and a draggable divider between list and preview.
+- Grid shows whole pictures (no cropping), with a tile size slider and the match crop on hover.
+- Preview opens fitted to width, with fit height, zoom, drag to pan, next/previous match
+  (n and N), and page thumbnails for PDFs.
+
+**B. Relevance you can read**
+- A match percentage on every result, scaled against the best hit, with a tooltip saying why.
+- Filter chips: Strong (70% and up), Good (40% and up), Any.
+- "Why it matched" line: each word with its count in that file, for example `invoice x3, kettle x1`.
+
+**C. Several keywords**
+- Words become chips, each with its own count, plus the overlap: `invoice 312, kettle 40, both 12`.
+- Mode control: All words (default), Any word, Exact phrase.
+- Operators: `"exact phrase"`, `a OR b`, `-excluded`, `near:3` (words within 3 of each other).
+- "Also show files with some of the words", ranked by how many matched (2 of 3 words).
+- Each word gets its own highlight colour in list and preview.
+
+**D. A real filter bar**
+- Controls instead of typed filters: type, date range, folder, size, page count, and
+  has link / email / secret / QR. Active filters show as removable chips; typed ones still work.
+
+**E. Polish**
+- Result count and time, loading placeholders, better empty states ("no match, try these"),
+  remembered window layout, first-run tips.
+
+Order: A, then C and B together (they share the matching code), then D, then E.
+Each ends in an installed build to try before moving on.
+
+### v0.5.0: complete on Linux (then Windows and macOS)
+
+Decisions: finish and polish on Linux first; mostly English content, so Indian scripts wait;
+meaning search is in. Honest starting point: 0.4.0 is a good keyword search, and keyword
+search is a commodity. This release is about finding things you can only describe.
+
+**A. Index what you meant to index (first, small)**
+- Documents by default. Source code and config files (`.rs .py .js .ts .json .toml .yml` and similar)
+  are skipped unless "Include code files" is on in Settings.
+- Folders that are code projects (hold `.git`, `package.json`, `Cargo.toml`, `pyproject.toml`) are skipped
+  unless added on purpose.
+- One-click "Remove code files from the index" for what is already there; a "Skipped" list that says what
+  was left out and why.
+- Indexing control: time left estimate, per-folder progress, a CPU limit, pause on battery.
+- Watch folders with inotify instead of looking every 20 seconds; reuse the text of a renamed or moved
+  file by its content hash instead of reading it again.
+
+**B. Meaning search**
+- Local models only, no network after setup. A small text model for what the words mean and an
+  image model for what a picture shows.
+- Hybrid: keyword and meaning results are merged, and results found only by meaning are labelled.
+- Each typed word is matched on its own, by exact text or by meaning, and a file must match every
+  word (the intersection). "kettle receipt" does not need those exact words together.
+- Built in the background at low priority; search works at once and gets better as it finishes.
+- A switch to turn it off; measured on a copy of real files before it ships.
+
+**C. Fast to reach**
+- Quick-open: a small centred window from the keyboard shortcut. Type, arrows, Enter.
+- GNOME search provider: press Super, type, and Findling results appear in the Activities overview.
+
+**D. A screen that helps before you type**
+- Home: recent files, smart collections (Receipts, Tickets, Chats, Documents), a timeline by month.
+- Extracted info beside the preview: links, emails, amounts, dates, order and tracking numbers, each with Copy.
+- Quick Look (Space), multi-select for copy, trash and open, drag a result out into another app.
+- Search box: suggestions from your own words, recent searches, a short operator help.
+
+**E. More file types**: Word, Excel, PowerPoint, OpenDocument, EPUB, web pages, email files.
+
+**F. Ready to hand to others**: AppImage and Flatpak, a clean install test, CI, a local diagnostics page,
+a note on privacy (nothing leaves the machine).
+
+Order: A, B, C, D, E, F. Each ends in an installed build.
+
 ### Later
 Windows and macOS builds, Word files, Hindi and other scripts, search by picture content.
 
