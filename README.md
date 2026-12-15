@@ -131,8 +131,12 @@ cargo build --release -p findling-app --features custom-protocol
 # optional: fetch the text recognition models and build the .deb
 scripts/get-models.sh
 cargo install tauri-cli --version "^2" --locked
-cargo tauri build --config src-tauri/tauri.package.json
+cargo tauri build --config src-tauri/tauri.package.json                      # .deb
+cargo tauri build --config src-tauri/tauri.package.json --bundles appimage   # AppImage
 ```
+
+The AppImage runs anywhere but cannot register the GNOME overview search provider, which needs files in
+`/usr/share`. Use the `.deb` for that.
 
 When running a plain build, put `det.onnx`, `rec.onnx` and `dict.txt` in
 `~/.local/share/findling/models/`.
