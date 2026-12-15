@@ -153,7 +153,7 @@ fn normalise(vector: &mut [f32]) {
 }
 
 /// Unit vectors keep every value within -1 to 1, so one byte each is plenty for comparing words.
-fn quantise(vector: &[f32]) -> Vec<u8> {
+pub fn quantise(vector: &[f32]) -> Vec<u8> {
     vector.iter().map(|v| (v * 127.0).round().clamp(-127.0, 127.0) as i8 as u8).collect()
 }
 

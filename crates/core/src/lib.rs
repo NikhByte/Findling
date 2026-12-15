@@ -4,6 +4,7 @@ pub mod extract;
 pub mod info;
 pub mod library;
 pub mod mail;
+pub mod clip;
 pub mod meaning;
 pub mod ocr;
 pub mod office;
@@ -21,6 +22,7 @@ use serde::Serialize;
 use walkdir::{DirEntry, WalkDir};
 
 pub use extract::{Kind, TextLine};
+use clip::Clip;
 use meaning::Meaning;
 use query::Query;
 use ocr::Ocr;
@@ -185,6 +187,7 @@ pub struct FileInfo {
 pub struct Index {
     db: Connection,
     meaning: Option<Arc<Meaning>>,
+    clip: Option<Arc<Clip>>,
 }
 
 pub fn data_dir() -> Result<PathBuf> {
@@ -233,9 +236,10 @@ impl Index {
              CREATE TABLE IF NOT EXISTS excluded (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;",
+             CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS image_vecs (id INTEGER PRIMARY KEY, vec BLOB NOT NULL);",
         )?;
-        let mut index = Self { db, meaning: None };
+        let mut index = Self { db, meaning: None, clip: None };
         // An index made before content hashes existed gets the column.
         let has_hash = index
             .db
@@ -272,6 +276,31 @@ impl Index {
     /// Lets searches also match words by meaning. Without it, only spelling is used.
     pub fn set_meaning(&mut self, meaning: Option<Arc<Meaning>>) {
         self.meaning = meaning;
+    }
+
+    /// Lets searches find pictures by what they show. Without it, only text is searched.
+    pub fn set_clip(&mut self, clip: Option<Arc<Clip>>) {
+        self.clip = clip;
+    }
+
+    /// Gives a batch of pictures their vectors. Returns how many are still waiting.
+    pub fn embed_pictures(&self, batch: usize) -> Result<usize> {
+        match &self.clip {
+            Some(clip) => clip.embed_pending(&self.db, batch),
+            None => Ok(0),
+        }
+    }
+
+    /// Paths of pictures that look like the words, best first, with their scores.
+    pub fn pictures(&self, words: &str) -> Result<Vec<(String, f32)>> {
+        let Some(clip) = &self.clip else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        for (id, score) in clip.look_like(&self.db, words)? {
+            if let Ok(path) = self.db.query_row("SELECT path FROM files WHERE id = ?1", [id], |r| r.get::<_, String>(0)) {
+                out.push((path, score));
+            }
+        }
+        Ok(out)
     }
 
     /// Gives a batch of words their meaning vectors. Returns how many words are still waiting.
