@@ -56,7 +56,7 @@ export function Details({ id }: { id: number }) {
         <div className="max-h-48 space-y-2 overflow-auto px-4 pb-3">
           {kinds.map((kind) => (
             <div key={kind}>
-              <div className="mb-1 capitalize text-(--dim)">{TITLES[kind][1]}</div>
+              <div className="mb-1 text-(--dim)">{TITLES[kind][1].charAt(0).toUpperCase() + TITLES[kind][1].slice(1)}</div>
               {found
                 .filter((f) => f.kind === kind)
                 .map((f) => (
