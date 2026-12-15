@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { bytes, fileName, folderName, shortDate, type Preview } from './api';
+import { Details } from './Details';
 import { Highlight } from './Highlight';
 import { Menu, MenuItem } from './Menu';
 import { useStored } from './stored';
@@ -131,6 +132,8 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
         <button className="button" onClick={onTrash}>Trash</button>
         <button className="button primary" onClick={() => onOpen(false)}>Open</button>
       </header>
+
+      <Details id={preview.id} />
 
       <div ref={scroller} className="flex-1 overflow-auto p-4">
         {preview.image ? (

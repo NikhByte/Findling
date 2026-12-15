@@ -105,6 +105,13 @@ async fn search(
         .collect())
 }
 
+/// Links, emails, amounts, dates and reference numbers found in a file's text.
+#[tauri::command]
+async fn info(id: i64) -> Reply<Vec<findling_core::info::Found>> {
+    let file = open_index()?.file(id).map_err(fail)?;
+    Ok(findling_core::info::find(&file.body))
+}
+
 #[derive(Serialize)]
 struct PreviewLine {
     number: usize,
@@ -623,7 +630,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, preview, info, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())

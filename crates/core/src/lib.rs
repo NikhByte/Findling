@@ -1,6 +1,7 @@
 //! Findling's index: watch chosen folders, store their text in SQLite, search it.
 
 pub mod extract;
+pub mod info;
 pub mod library;
 pub mod meaning;
 pub mod ocr;

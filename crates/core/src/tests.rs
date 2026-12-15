@@ -431,3 +431,18 @@ fn meaning_vectors_are_rebuilt_when_the_model_changes() {
     index.set_meaning(Some(Arc::new(Meaning::new(Box::new(Fake("two"))))));
     assert_eq!(index.embed_pending(1).unwrap(), 2);
 }
+
+#[test]
+fn picks_links_emails_amounts_dates_and_references_out_of_text() {
+    let text = "Order #AB-123456 placed 14 Mar 2026.\nTotal ₹1,299.50 (was $15.00). Pay at https://shop.example.com/pay?id=7.\n\
+                Mail help@shop.example.com. Tracking: 1Z999AA10123456784, due 2026-03-20 and 03/04/2026.\n\
+                Order status: shipped. Again help@shop.example.com";
+    let found = info::find(text);
+    let of = |kind: &str| -> Vec<&str> { found.iter().filter(|f| f.kind == kind).map(|f| f.value.as_str()).collect() };
+    assert_eq!(of("link"), ["https://shop.example.com/pay?id=7"]);
+    assert_eq!(of("email"), ["help@shop.example.com"]);
+    assert_eq!(of("amount"), ["₹1,299.50", "$15.00"]);
+    assert_eq!(of("date"), ["14 Mar 2026", "2026-03-20", "03/04/2026"]);
+    assert_eq!(of("reference"), ["AB-123456", "1Z999AA10123456784"]);
+    assert!(info::find("nothing to see here").is_empty());
+}

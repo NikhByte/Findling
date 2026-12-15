@@ -1529,6 +1529,7 @@ dependencies = [
  "image",
  "oar-ocr",
  "ort",
+ "regex",
  "rqrr",
  "rusqlite",
  "serde",
