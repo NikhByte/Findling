@@ -446,3 +446,59 @@ fn picks_links_emails_amounts_dates_and_references_out_of_text() {
     assert_eq!(of("reference"), ["AB-123456", "1Z999AA10123456784"]);
     assert!(info::find("nothing to see here").is_empty());
 }
+
+/// A zip file holding the given parts, built the way word processors do.
+fn zip_of(parts: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in parts {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn reads_word_excel_powerpoint_opendocument_and_epub_files() {
+    let (_tmp, docs, mut index) = setup();
+    let docx = zip_of(&[(
+        "word/document.xml",
+        r#"<w:document><w:body><w:p><w:r><w:t xml:space="preserve">Quarterly </w:t></w:r><w:r><w:t>budget &amp; plan</w:t></w:r></w:p>
+           <w:p><w:r><w:instrText>HYPERLINK "secretfield"</w:instrText></w:r><w:r><w:t>second paragraph</w:t></w:r></w:p></w:body></w:document>"#,
+    )]);
+    let xlsx = zip_of(&[
+        ("xl/sharedStrings.xml", "<sst><si><t>Teapot inventory</t></si><si><t>Shelf</t></si></sst>"),
+        ("xl/worksheets/sheet1.xml", r#"<row><c t="inlineStr"><is><t>Alpha</t></is></c><c><v>7</v></c><c t="inlineStr"><is><t>Beta</t></is></c></row>"#),
+    ]);
+    let pptx = zip_of(&[
+        ("ppt/slides/slide10.xml", "<p:sld><a:p><a:r><a:t>Tenth slide</a:t></a:r></a:p></p:sld>"),
+        ("ppt/slides/slide2.xml", "<p:sld><a:p><a:r><a:t>Second slide</a:t></a:r></a:p></p:sld>"),
+    ]);
+    let odt = zip_of(&[("content.xml", "<office:text><text:p>Hello <text:span>from</text:span> writer</text:p><text:p>Dos&#233;</text:p></office:text>")]);
+    let epub = zip_of(&[("OEBPS/ch1.xhtml", "<html><head><style>p{color:red}</style></head><body><h1>Chapter</h1><p>Moby voyage</p></body></html>")]);
+    for (name, bytes) in [("plan.docx", &docx), ("stock.xlsx", &xlsx), ("deck.pptx", &pptx), ("note.odt", &odt), ("book.epub", &epub)] {
+        fs::write(docs.join(name), bytes).unwrap();
+    }
+    fs::write(docs.join("broken.docx"), b"not a zip").unwrap();
+    let report = refresh(&mut index);
+    assert_eq!((report.added, report.failed), (5, 1));
+
+    assert_eq!(names(&index, "quarterly budget"), ["plan.docx"]);
+    assert_eq!(names(&index, "budget & plan"), ["plan.docx"]);
+    assert_eq!(names(&index, "secretfield"), Vec::<String>::new(), "field codes are not text");
+    assert_eq!(names(&index, "teapot shelf"), ["stock.xlsx"]);
+    assert_eq!(names(&index, "slide"), ["deck.pptx"]);
+    assert_eq!(names(&index, "writer"), ["note.odt"]);
+    assert_eq!(names(&index, "dosé"), ["note.odt"]);
+    assert_eq!(names(&index, "voyage"), ["book.epub"]);
+    assert_eq!(names(&index, "color"), Vec::<String>::new(), "style rules are not text");
+
+    // Neighbouring cells stay apart.
+    let sheet = index.search("alpha", 5).unwrap();
+    assert!(index.file(sheet[0].id).unwrap().body.contains("Alpha Beta"));
+
+    // Slides come in order, and the text is what the preview shows.
+    let hit = index.search("slide", 5).unwrap();
+    let body = index.file(hit[0].id).unwrap().body;
+    assert!(body.find("Second").unwrap() < body.find("Tenth").unwrap());
+}

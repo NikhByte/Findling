@@ -5,6 +5,7 @@ pub mod info;
 pub mod library;
 pub mod meaning;
 pub mod ocr;
+pub mod office;
 pub mod query;
 
 use std::collections::{HashMap, HashSet};
@@ -398,7 +399,7 @@ impl Index {
                     continue;
                 };
                 let Ok(meta) = entry.metadata() else { continue };
-                if meta.len() > kind.max_bytes() {
+                if meta.len() > kind.limit_for(entry.path()) {
                     continue;
                 }
                 // Without the models, leave images for later instead of marking them failed.

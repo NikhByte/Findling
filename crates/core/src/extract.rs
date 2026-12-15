@@ -44,7 +44,7 @@ pub fn is_project(dir: &Path) -> bool {
 impl Kind {
     pub fn of(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        if TEXT_EXTENSIONS.contains(&ext.as_str()) {
+        if TEXT_EXTENSIONS.contains(&ext.as_str()) || crate::office::EXTENSIONS.contains(&ext.as_str()) {
             Some(Self::Text)
         } else if ext == "pdf" {
             Some(Self::Pdf)
@@ -60,6 +60,15 @@ impl Kind {
             Self::Text => "text",
             Self::Pdf => "pdf",
             Self::Image => "image",
+        }
+    }
+
+    /// Documents are zipped and often hold pictures, so they get a larger limit than plain text.
+    pub fn limit_for(self, path: &Path) -> u64 {
+        if crate::office::is_office(path) {
+            200 * 1024 * 1024
+        } else {
+            self.max_bytes()
         }
     }
 
@@ -91,6 +100,9 @@ pub struct Extracted {
 
 pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> {
     match kind {
+        Kind::Text if crate::office::is_office(path) => {
+            Ok(Extracted { body: crate::office::read(path)?, ..Extracted::default() })
+        }
         Kind::Text => Ok(Extracted {
             body: String::from_utf8_lossy(&std::fs::read(path)?).into_owned(),
             ..Extracted::default()

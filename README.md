@@ -10,8 +10,8 @@ Version 0.5.0, in development (see [PLAN.md](PLAN.md)). Linux only for now.
 ## What it does
 
 - Add folders or single files, by button or by dropping them on the window
-- Reads Markdown, text, HTML, JSON, CSV, PDF (scanned pages too) and images, including the text
-  inside screenshots
+- Reads Markdown, text, HTML, JSON, CSV, PDF (scanned pages too), Word, Excel, PowerPoint, OpenDocument and
+  EPUB files, and images, including the text inside screenshots
 - Search as you type, with partial words; every word has to match
 - Matches are highlighted in the preview. On images and scanned pages the match is boxed
 - Open the file or its folder, copy its text
