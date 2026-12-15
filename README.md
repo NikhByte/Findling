@@ -73,7 +73,7 @@ in front minimizes it.
 Findling reads each file's text: plain text directly, PDFs through `pdftotext`, and scanned pages
 and images through text recognition models (PaddleOCR, as ONNX files) that run on your computer.
 The text goes into a SQLite database using FTS5 with the trigram tokenizer, which is what makes
-partial words work. Watched folders are checked again every 20 seconds.
+partial words work. Watched folders are followed as files change, with a slower full check as a safety net.
 
 The app has no network code. The text recognition models ship inside the installer, and the only
 download is `scripts/get-models.sh`, which you run when building the package.

@@ -181,6 +181,14 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           </div>
           <p className="text-(--dim)">None of these change your files. Findling {version}.</p>
         </Section>
+
+        <Section title="Privacy and what is installed">
+          <p>Everything stays on this computer. Findling has no network code: it does not look anything up, send anything, or check for updates. Your files are only ever read, never changed.</p>
+          <p className="text-(--dim)">
+            Text in pictures and scans: {overview.status.problem?.startsWith('Images are skipped') ? 'model not installed, so pictures are skipped' : 'ready'}.
+            {' '}Search by meaning: {overview.status.meaning_ready ? 'model installed' : 'model not installed, spelling only'}.
+          </p>
+        </Section>
       </div>
     </div>
   );
