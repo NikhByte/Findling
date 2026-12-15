@@ -354,6 +354,19 @@ async fn thumbnail(id: i64) -> Reply<String> {
     Ok(data_url("image/jpeg", jpeg.get_ref()))
 }
 
+/// A small picture of one PDF page (counting from 1), for the page strip in the preview.
+#[tauri::command]
+async fn page_thumb(id: i64, page: usize) -> Reply<String> {
+    let file = open_index()?.file(id).map_err(fail)?;
+    if file.kind != Kind::Pdf {
+        return Err("only PDFs have pages".into());
+    }
+    let picture = render_page(&file.path, page, 24).map_err(fail)?;
+    let mut jpeg = Cursor::new(Vec::new());
+    picture.thumbnail(140, 200).to_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).map_err(fail)?;
+    Ok(data_url("image/jpeg", jpeg.get_ref()))
+}
+
 #[derive(Serialize)]
 struct Crop {
     image: String,
@@ -744,7 +757,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, diagnostics, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())
