@@ -1,3 +1,5 @@
+import type { DragEvent } from 'react';
+
 export interface Card {
   id: number;
   path: string;
@@ -81,3 +83,11 @@ export const duration = (seconds: number) =>
 
 export const bytes = (n: number) =>
   n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+/** Lets a result be dragged out of the window into a file manager or another app. */
+export const dragFile = (e: DragEvent, path: string) => {
+  const uri = 'file://' + path.split('/').map(encodeURIComponent).join('/');
+  e.dataTransfer.setData('text/uri-list', uri);
+  e.dataTransfer.setData('text/plain', path);
+  e.dataTransfer.effectAllowed = 'copy';
+};

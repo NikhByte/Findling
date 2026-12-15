@@ -292,6 +292,32 @@ impl Index {
         Ok((done as usize, waiting))
     }
 
+    /// Words of the index that start with what was typed, shortest first, for the search box.
+    pub fn suggest(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        let prefix = prefix.to_lowercase();
+        if prefix.chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+        let escaped = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        Ok(self
+            .db
+            .prepare("SELECT word FROM vocab WHERE word LIKE ?1 ESCAPE '\\' AND word != ?2 ORDER BY length(word), word LIMIT ?3")?
+            .query_map(params![format!("{escaped}%"), prefix, limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many files were last changed in each month, newest month first.
+    pub fn timeline(&self, months: usize) -> Result<Vec<(String, usize)>> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT strftime('%Y-%m', mtime / 1000000000, 'unixepoch') AS month, count(*) FROM files
+                 WHERE mtime > 0 GROUP BY month ORDER BY month DESC LIMIT ?1",
+            )?
+            .query_map([months as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn saved(&self) -> Result<Vec<String>> {
         Ok(self
             .db

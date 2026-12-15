@@ -16,7 +16,7 @@ use indexer::{Indexer, Status};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 const MAX_PREVIEW_LINES: usize = 3000;
@@ -557,6 +557,59 @@ fn close_window(window: tauri::Window) -> Reply<()> {
     window.close().map_err(fail)
 }
 
+/// Hides the window the call came from. The quick-open window is kept for the next time.
+#[tauri::command]
+fn hide_window(window: tauri::Window) -> Reply<()> {
+    window.hide().map_err(fail)
+}
+
+/// Brings up the main window, from the quick-open window.
+#[tauri::command]
+fn open_main(app: tauri::AppHandle) {
+    show(&app);
+    if let Some(window) = app.get_webview_window("quick") {
+        let _ = window.hide();
+    }
+}
+
+/// Words that start with what was typed, for the search box.
+#[tauri::command]
+async fn suggest(prefix: String) -> Reply<Vec<String>> {
+    open_index()?.suggest(&prefix, 6).map_err(fail)
+}
+
+/// Files per month, newest first, for the home band.
+#[tauri::command]
+async fn timeline() -> Reply<Vec<(String, usize)>> {
+    open_index()?.timeline(18).map_err(fail)
+}
+
+/// The small centred search window. Shown if hidden, hidden if it is already in front.
+fn toggle_quick(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("quick") {
+        if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.set_focus();
+            let _ = window.emit("quick-shown", ());
+        }
+        return;
+    }
+    let built = tauri::WebviewWindowBuilder::new(app, "quick", tauri::WebviewUrl::App("index.html?quick=1".into()))
+        .title("Findling")
+        .inner_size(680.0, 460.0)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .center()
+        .build();
+    if let Ok(window) = built {
+        let _ = window.set_focus();
+    }
+}
+
 fn show(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -608,7 +661,11 @@ fn main() {
     tauri::Builder::default()
         // Running the command again shows the window, or closes it if it is in front.
         // Bind it to a desktop shortcut.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.iter().any(|a| a == "--quick") {
+                toggle_quick(app);
+                return;
+            }
             match app.get_webview_window("main") {
                 Some(window) if window.is_focused().unwrap_or(false) => {
                     let _ = window.minimize();
@@ -623,7 +680,13 @@ fn main() {
             // Without a tray the app still works; closing then quits.
             let tray = add_tray(app).is_ok();
             app.manage(HasTray(tray));
-            if tray && std::env::args().any(|a| a == "--hidden") {
+            if tray && std::env::args().any(|a| a == "--quick") {
+                // Started by the quick-open shortcut: only the small window, the main one stays hidden.
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                toggle_quick(app.handle());
+            } else if tray && std::env::args().any(|a| a == "--hidden") {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
@@ -639,7 +702,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, info, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, preview, info, suggest, timeline, hide_window, open_main, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())

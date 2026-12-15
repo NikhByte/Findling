@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { fileName, shortDate, type Card } from './api';
+import { dragFile, fileName, shortDate, type Card } from './api';
 import { Highlight } from './Highlight';
 import { MatchCrop } from './MatchCrop';
 
@@ -60,6 +60,8 @@ export function Grid({ cards, selected, onSelect, onView, size }: Props) {
         <button
           key={card.id}
           data-selected={card.id === selected}
+          draggable
+          onDragStart={(e) => dragFile(e, card.path)}
           onClick={() => onSelect(card.id)}
           onDoubleClick={() => onView(card.id)}
           className={`text-left rounded-lg overflow-hidden border-2 bg-(--panel) cursor-pointer ${card.id === selected ? 'border-(--accent)' : 'border-(--line)'}`}

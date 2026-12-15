@@ -518,3 +518,29 @@ fn reads_email_files_with_encoded_headers_and_multipart_bodies() {
     assert!(names(&index, "passport").is_empty(), "the html copy and attachments are not used when plain text exists");
     assert_eq!(names(&index, "help@shop.example.com"), ["order.eml"]);
 }
+
+#[test]
+fn suggests_words_and_counts_files_by_month() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "invoice invoicing inventory ink\n").unwrap();
+    fs::write(docs.join("b.txt"), "invoice again, 100%_sure\n").unwrap();
+    let old = docs.join("old.txt");
+    fs::write(&old, "kettle\n").unwrap();
+    // 2026-03-14 12:00 UTC.
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_773_489_600);
+    fs::File::options().write(true).open(&old).unwrap().set_modified(when).unwrap();
+    refresh(&mut index);
+
+    assert_eq!(index.suggest("inv", 5).unwrap(), ["invoice", "inventory", "invoicing"]);
+    assert_eq!(index.suggest("invoic", 5).unwrap(), ["invoice", "invoicing"]);
+    assert!(index.suggest("invoice", 5).unwrap().is_empty(), "the word itself is not suggested");
+    assert!(index.suggest("i", 5).unwrap().is_empty(), "one letter is too little");
+    assert!(index.suggest("%%", 5).unwrap().is_empty(), "wildcards are literal");
+
+    let months = index.timeline(12).unwrap();
+    assert_eq!(months.iter().map(|(_, n)| n).sum::<usize>(), 3);
+    assert_eq!(months.last().unwrap(), &("2026-03".to_owned(), 1));
+    // The month chips search with date:YYYY-MM.
+    assert_eq!(names(&index, "date:2026-03"), ["old.txt"]);
+    assert_eq!(names(&index, "kettle date:2026-04"), Vec::<String>::new());
+}
