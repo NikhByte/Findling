@@ -34,10 +34,22 @@ pub struct Status {
     pub meaning_waiting: usize,
 }
 
+/// True while a laptop battery is being drained.
+fn on_battery() -> bool {
+    std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|supply| {
+        std::fs::read_to_string(supply.path().join("status")).is_ok_and(|s| s.trim() == "Discharging")
+    })
+}
+
+/// Paused by the user, or by the wish to keep reading to when the charger is in.
 fn is_paused() -> bool {
+    let setting = |index: &Index, key: &str| index.setting(key).map(|v| v.as_deref() == Some("true"));
     default_db_path()
-        .and_then(|db| Index::open(&db)?.setting("paused"))
-        .is_ok_and(|v| v.as_deref() == Some("true"))
+        .and_then(|db| {
+            let index = Index::open(&db)?;
+            Ok(setting(&index, "paused")? || (setting(&index, "pause_on_battery")? && on_battery()))
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Clone)]

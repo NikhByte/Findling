@@ -221,7 +221,7 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
     })
 }
 
-const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning"];
+const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery"];
 
 #[derive(Serialize)]
 struct Overview {

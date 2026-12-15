@@ -133,6 +133,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
 
         <Section title="Reading and background">
           <Toggle label="Pause reading" hint="Nothing new is read. What is already indexed stays searchable." on={settings.paused === 'true'} onChange={(on) => onSetting('paused', String(on))} />
+          <Toggle label="Pause reading on battery" hint="Waits for the charger, then carries on by itself. Good for long first reads on a laptop." on={settings.pause_on_battery === 'true'} onChange={(on) => onSetting('pause_on_battery', String(on))} />
           <Toggle label="Keep running when the window is closed" hint="Findling stays in the tray and keeps reading new files." on={settings.close_to_tray === 'true'} onChange={(on) => onSetting('close_to_tray', String(on))} />
           <Toggle label="Start when I sign in" hint="Starts hidden in the tray." on={overview.autostart} onChange={onAutostart} />
         </Section>
