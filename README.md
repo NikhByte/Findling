@@ -1,22 +1,25 @@
 # Findling
 
-Find anything you have read or captured, from one search box. Documents, PDFs and screenshots
-are read on your own computer; nothing is sent anywhere.
+Find anything you have read or captured, from one search box. Findling reads your documents, PDFs
+and screenshots on your own computer, and nothing is sent anywhere.
+
+![Searching "timeout" finds the words inside a screenshot and in a text note; the match is boxed on the image](docs/media/search-screenshot.png)
 
 First release, v0.1.0 (see [PLAN.md](PLAN.md)). Linux only for now.
 
-## What works
+## What it does
 
 - Add folders or single files, by button or by dropping them on the window
-- Markdown, text, HTML, JSON, CSV, PDF (scanned pages too) and images
-- Search as you type, with partial words; matches are highlighted in the preview
+- Reads Markdown, text, HTML, JSON, CSV, PDF (scanned pages too) and images, including the text
+  inside screenshots
+- Search as you type, with partial words; every word has to match
+- Matches are highlighted in the preview. On images and scanned pages the match is boxed
 - Open the file or its folder, copy its text
 - New and changed files are picked up within about 20 seconds while the app is open
 
-## Not yet
+![Searching "4,800" finds the amount on a scanned invoice PDF and boxes it on the page](docs/media/search-scanned-pdf.png)
 
-AppImage, tray icon, start at login, and filters. Only the first 100 pages of a PDF are read.
-HTML files are searched with their tags included.
+The screenshots above use made-up sample files.
 
 ## Install
 
@@ -28,44 +31,74 @@ sudo apt install ./Findling_0.1.0_amd64.deb
 
 It includes the text recognition models and pulls in `poppler-utils`.
 
+I have built and run it on Ubuntu 26.04 (kernel 7.0). I haven't tried other distributions yet.
+
+## Using it
+
+Press the shortcut you bind (see below), type, and use the arrow keys to move through the results.
+
+| Key | Does |
+|---|---|
+| Up, Down | Move through results |
+| Enter | Open the file |
+| Ctrl+C | Copy the text of the file |
+| Esc | Clear the search, then close the window |
+
+Bind `findling-app` to a key in your desktop's keyboard settings. Running it while the window is
+in front minimizes it.
+
+## How it works
+
+Findling reads each file's text: plain text directly, PDFs through `pdftotext`, and scanned pages
+and images through text recognition models (PaddleOCR, as ONNX files) that run on your computer.
+The text goes into a SQLite database using FTS5 with the trigram tokenizer, which is what makes
+partial words work. Watched folders are checked again every 20 seconds.
+
+The app has no network code. The text recognition models ship inside the installer, and the only
+download is `scripts/get-models.sh`, which you run when building the package.
+
+It never changes or deletes your files.
+
+### Where things are kept
+
+| What | Where |
+|---|---|
+| Index | `~/.local/share/findling/index.db` |
+| Text recognition models | `~/.local/share/findling/models/` (plain builds only) |
+
+To stop searching a folder, open **Folders** and remove it. That deletes its entries from the
+index and leaves the files alone. To start over, close the app and delete `index.db`.
+
+## Not yet
+
+AppImage, tray icon, start at login, and filters. Only the first 100 pages of a PDF are read.
+HTML files are searched with their tags included.
+
 ## Building
 
 ```bash
+# system packages
 sudo apt install libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev poppler-utils
-```
 
-```bash
+# interface, then the app
 npm --prefix ui install && npm --prefix ui run build
-```
-
-```bash
 cargo build --release -p findling-app --features custom-protocol
-```
 
-To fetch the text recognition models and build the package:
-
-```bash
+# optional: fetch the text recognition models and build the .deb
 scripts/get-models.sh
-```
-
-```bash
 cargo install tauri-cli --version "^2" --locked
-```
-
-```bash
 cargo tauri build --config src-tauri/tauri.package.json
 ```
 
 When running a plain build, put `det.onnx`, `rec.onnx` and `dict.txt` in
 `~/.local/share/findling/models/`.
 
-## Shortcut
-
-Bind `findling-app` to a key in your desktop's keyboard settings. Running it while
-the window is in front minimizes it.
-
 ## Tests
 
 ```bash
 cargo test
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE). Third-party components are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
