@@ -20,6 +20,10 @@ First release, v0.1.0 (see [PLAN.md](PLAN.md)). Linux only for now.
 ![Searching "4,800" finds the amount on a scanned invoice PDF and boxes it on the page](docs/media/search-scanned-pdf.png)
 
 The screenshots above use made-up sample files.
+[Watch the 50-second demo] 
+
+https://github.com/user-attachments/assets/06a9712d-864e-45d0-b1af-bd9a50aacd99
+
 
 ## Install
 
