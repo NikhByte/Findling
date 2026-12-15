@@ -502,3 +502,19 @@ fn reads_word_excel_powerpoint_opendocument_and_epub_files() {
     let body = index.file(hit[0].id).unwrap().body;
     assert!(body.find("Second").unwrap() < body.find("Tenth").unwrap());
 }
+
+#[test]
+fn reads_email_files_with_encoded_headers_and_multipart_bodies() {
+    let (_tmp, docs, mut index) = setup();
+    let plain = "From: Shop <help@shop.example.com>\r\nTo: me@example.com\r\nSubject: =?UTF-8?B?UmVjZWlwdCBmb3IgeW91ciBrZXR0bGU=?=\r\nDate: Mon, 3 Mar 2026 10:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nYour order AB-445566 shipped. Caf=C3=A9 voucher=\r\n inside.\r\n";
+    let multi = "From: a@example.com\nSubject: Trip\nContent-Type: multipart/alternative; boundary=\"XX\"\n\n--XX\nContent-Type: text/html\n\n<p>html only passport</p>\n--XX\nContent-Type: text/plain\nContent-Transfer-Encoding: base64\n\ncGxhaW4gYm9hcmRpbmcgcGFzcw==\n--XX\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=\"x.pdf\"\nContent-Transfer-Encoding: base64\n\nJVBERi0xLjQ=\n--XX--\n";
+    fs::write(docs.join("order.eml"), plain).unwrap();
+    fs::write(docs.join("trip.eml"), multi).unwrap();
+    assert_eq!(refresh(&mut index).added, 2);
+    assert_eq!(names(&index, "receipt for your kettle"), ["order.eml"], "encoded subject");
+    assert_eq!(names(&index, "AB-445566"), ["order.eml"]);
+    assert_eq!(names(&index, "café voucher inside"), ["order.eml"], "quoted-printable and soft line breaks");
+    assert_eq!(names(&index, "plain boarding pass"), ["trip.eml"], "the plain part, decoded");
+    assert!(names(&index, "passport").is_empty(), "the html copy and attachments are not used when plain text exists");
+    assert_eq!(names(&index, "help@shop.example.com"), ["order.eml"]);
+}

@@ -3,6 +3,7 @@
 pub mod extract;
 pub mod info;
 pub mod library;
+pub mod mail;
 pub mod meaning;
 pub mod ocr;
 pub mod office;

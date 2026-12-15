@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ocr::Ocr;
 
-const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "csv", "html", "htm", "json", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css"];
+const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "csv", "html", "htm", "json", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css", "eml"];
 /// Text-like files that are mostly code or data, left out unless the user asks for them.
 pub const CODE_EXTENSIONS: &[&str] = &["json", "html", "htm", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css"];
 /// A folder holding one of these is a software project.
@@ -100,6 +100,9 @@ pub struct Extracted {
 
 pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> {
     match kind {
+        Kind::Text if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml")) => {
+            Ok(Extracted { body: crate::mail::read(&std::fs::read(path)?), ..Extracted::default() })
+        }
         Kind::Text if crate::office::is_office(path) => {
             Ok(Extracted { body: crate::office::read(path)?, ..Extracted::default() })
         }
