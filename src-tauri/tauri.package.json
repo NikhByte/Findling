@@ -1,6 +1,7 @@
 {
   "bundle": {
     "targets": ["deb"],
+    "linux": { "deb": { "depends": ["poppler-utils", "libwebkit2gtk-4.1-0", "libgtk-3-0", "libayatana-appindicator3-1"] } },
     "resources": { "models/": "models/", "../THIRD_PARTY.md": "THIRD_PARTY.md", "../LICENSE": "LICENSE" }
   }
 }
