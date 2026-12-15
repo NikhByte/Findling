@@ -426,6 +426,7 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
 }
 
 /// Brings a trashed file back to where it was.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[tauri::command]
 async fn undo_trash(path: String) -> Reply<()> {
     use trash::os_limited::{list, restore_all};
@@ -433,6 +434,13 @@ async fn undo_trash(path: String) -> Reply<()> {
     found.sort_by_key(|i| i.time_deleted);
     let newest = found.pop().ok_or("it is no longer in the trash")?;
     restore_all([newest]).map_err(fail)
+}
+
+/// macOS gives no way to list or restore the trash from here; the file stays in the Trash.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[tauri::command]
+async fn undo_trash(_path: String) -> Reply<()> {
+    Err("Restore it from the Trash in Finder".into())
 }
 
 /// Puts the picture, or a PDF page, on the clipboard. The web view cannot do this itself.
