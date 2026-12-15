@@ -1,0 +1,177 @@
+//! The few things that differ between Linux, macOS and Windows: opening files, the clipboard,
+//! start at sign-in, process priority and battery state.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+type Reply<T> = Result<T, String>;
+
+fn fail(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Starts a program and reaps it in the background, so it does not linger as a zombie.
+fn launch(mut command: Command) -> Reply<()> {
+    let mut child = command.spawn().map_err(fail)?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Opens a file or folder with whatever the desktop uses for it.
+pub fn open(target: &Path) -> Reply<()> {
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = Command::new("explorer");
+        // Explorer opens files with their default program, and does not return a useful exit code.
+        c.arg(target);
+        return launch(c);
+    };
+    #[cfg(not(target_os = "windows"))]
+    {
+        command.arg(target);
+        launch(command)
+    }
+}
+
+/// Shows a file in its folder, selected where the desktop can do that.
+pub fn reveal(file: &Path) -> Reply<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(file);
+        return launch(c);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut c = Command::new("explorer");
+        c.arg(format!("/select,{}", file.display()));
+        return launch(c);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    match file.parent() {
+        Some(parent) => open(parent),
+        None => open(file),
+    }
+}
+
+/// Makes background work yield to the rest of the desktop.
+pub fn lower_priority() {
+    #[cfg(unix)]
+    unsafe {
+        libc::nice(10);
+    }
+}
+
+/// True while a laptop battery is being drained.
+pub fn on_battery() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|supply| {
+            std::fs::read_to_string(supply.path().join("status")).is_ok_and(|s| s.trim() == "Discharging")
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("pmset")
+            .args(["-g", "batt"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Puts a picture on the clipboard. `rgba` is width * height * 4 bytes.
+pub fn copy_image(app: &tauri::AppHandle, rgba: Vec<u8>, width: usize, height: usize) -> Reply<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+        // The clipboard belongs to the window's thread.
+        app.run_on_main_thread(move || {
+            let pixels = Pixbuf::from_mut_slice(rgba, Colorspace::Rgb, true, 8, width as i32, height as i32, width as i32 * 4);
+            let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+            clipboard.set_image(&pixels);
+            clipboard.store();
+        })
+        .map_err(fail)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        let image = arboard::ImageData { width, height, bytes: rgba.into() };
+        arboard::Clipboard::new().and_then(|mut c| c.set_image(image)).map_err(fail)
+    }
+}
+
+fn exe() -> Reply<PathBuf> {
+    std::env::current_exe().map_err(fail)
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_file() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("autostart").join("findling.desktop"))
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_file() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join("Library/LaunchAgents/app.findling.plist"))
+}
+
+pub fn autostart_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("reg")
+            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Findling"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        autostart_file().is_some_and(|f| f.is_file())
+    }
+}
+
+/// Starts Findling hidden in the tray when the user signs in.
+pub fn set_autostart(on: bool) -> Reply<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let mut c = Command::new("reg");
+        if on {
+            c.args(["add", KEY, "/v", "Findling", "/t", "REG_SZ", "/f", "/d"]).arg(format!("\"{}\" --hidden", exe()?.display()));
+        } else {
+            c.args(["delete", KEY, "/v", "Findling", "/f"]);
+        }
+        let output = c.output().map_err(fail)?;
+        // Deleting a value that is not there is fine.
+        return if output.status.success() || !on { Ok(()) } else { Err("could not change the start-up setting".into()) };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let file = autostart_file().ok_or("no configuration folder")?;
+        if !on {
+            return match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
+                _ => Ok(()),
+            };
+        }
+        let exe = exe()?;
+        #[cfg(target_os = "linux")]
+        let entry = format!("[Desktop Entry]\nType=Application\nName=Findling\nExec=\"{}\" --hidden\nTerminal=false\n", exe.display());
+        #[cfg(target_os = "macos")]
+        let entry = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>app.findling</string>\n\
+             <key>ProgramArguments</key><array><string>{}</string><string>--hidden</string></array>\n\
+             <key>RunAtLoad</key><true/>\n</dict></plist>\n",
+            exe.display()
+        );
+        std::fs::create_dir_all(file.parent().ok_or("no configuration folder")?).map_err(fail)?;
+        std::fs::write(file, entry).map_err(fail)
+    }
+}

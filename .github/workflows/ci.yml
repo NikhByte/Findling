@@ -35,3 +35,28 @@ jobs:
       - run: npm --prefix ui ci
       - run: npm --prefix ui run build
       - run: cargo check --locked -p findling-app
+
+  portable:
+    name: Builds on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Poppler for PDF tests
+        if: runner.os == 'macOS'
+        run: brew install poppler
+      - run: npm --prefix ui ci
+      - run: npm --prefix ui run build
+      - run: cargo check --locked -p findling-app
+      - run: cargo test --locked -p findling-core
+        continue-on-error: ${{ runner.os == 'Windows' }}

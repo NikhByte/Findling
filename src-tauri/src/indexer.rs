@@ -34,20 +34,13 @@ pub struct Status {
     pub meaning_waiting: usize,
 }
 
-/// True while a laptop battery is being drained.
-fn on_battery() -> bool {
-    std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|supply| {
-        std::fs::read_to_string(supply.path().join("status")).is_ok_and(|s| s.trim() == "Discharging")
-    })
-}
-
 /// Paused by the user, or by the wish to keep reading to when the charger is in.
 fn is_paused() -> bool {
     let setting = |index: &Index, key: &str| index.setting(key).map(|v| v.as_deref() == Some("true"));
     default_db_path()
         .and_then(|db| {
             let index = Index::open(&db)?;
-            Ok(setting(&index, "paused")? || (setting(&index, "pause_on_battery")? && on_battery()))
+            Ok(setting(&index, "paused")? || (setting(&index, "pause_on_battery")? && crate::platform::on_battery()))
         })
         .unwrap_or(false)
 }
@@ -76,7 +69,7 @@ impl Indexer {
         std::thread::spawn(move || {
             let mut watcher: Option<RecommendedWatcher> = None;
             // Recognition threads inherit this, so the desktop stays responsive.
-            unsafe { libc::nice(10) };
+            crate::platform::lower_priority();
             let engine = ocr::models_dir().and_then(|dir| {
                 // Models put in the user's data folder win over the packaged ones.
                 match bundled {

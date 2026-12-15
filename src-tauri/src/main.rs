@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod indexer;
+mod platform;
+#[cfg(target_os = "linux")]
 mod provider;
 
 use std::collections::HashMap;
@@ -9,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use findling_core::extract::render_page;
-use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use findling_core::library::{Counts, Folder};
 use findling_core::{default_db_path, marks, Index, Kind, Mark, Mode, Scope, Sort, WordCount};
 use indexer::{Indexer, Status};
@@ -293,7 +294,7 @@ async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
         skipped_code: skipped.0,
         skipped_projects: skipped.1,
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
-        autostart: autostart_file().is_some_and(|f| f.is_file()),
+        autostart: platform::autostart_enabled(),
         index_bytes: std::fs::metadata(&db).map_or(0, |m| m.len()),
         data_dir: db.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
     })
@@ -449,16 +450,8 @@ async fn copy_image(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
         Kind::Text => return Err("text files have no picture".into()),
     };
     let rgba = picture.into_rgba8();
-    let (width, height) = (rgba.width() as i32, rgba.height() as i32);
-    let bytes = rgba.into_raw();
-    // The clipboard belongs to the window's thread.
-    app.run_on_main_thread(move || {
-        let pixels = Pixbuf::from_mut_slice(bytes, Colorspace::Rgb, true, 8, width, height, width * 4);
-        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
-        clipboard.set_image(&pixels);
-        clipboard.store();
-    })
-    .map_err(fail)
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    platform::copy_image(&app, rgba.into_raw(), width, height)
 }
 
 /// Moves an indexed file to the desktop's trash, from where it can be restored.
@@ -481,29 +474,12 @@ async fn open_path(path: String) -> Reply<()> {
     if !allowed {
         return Err("not one of your folders".into());
     }
-    xdg_open(target)
-}
-
-fn autostart_file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("autostart").join("findling.desktop"))
+    platform::open(target)
 }
 
 #[tauri::command]
 async fn set_autostart(on: bool) -> Reply<()> {
-    let file = autostart_file().ok_or("no configuration folder")?;
-    if !on {
-        return match std::fs::remove_file(file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
-            _ => Ok(()),
-        };
-    }
-    let exe = std::env::current_exe().map_err(fail)?;
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Findling\nExec=\"{}\" --hidden\nTerminal=false\n",
-        exe.display()
-    );
-    std::fs::create_dir_all(file.parent().ok_or("no configuration folder")?).map_err(fail)?;
-    std::fs::write(file, entry).map_err(fail)
+    platform::set_autostart(on)
 }
 
 #[tauri::command]
@@ -549,20 +525,11 @@ async fn remove_root(path: String, indexer: State<'_, Indexer>) -> Reply<()> {
     Ok(())
 }
 
-fn xdg_open(target: &Path) -> Reply<()> {
-    let mut child = std::process::Command::new("xdg-open").arg(target).spawn().map_err(fail)?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
-}
-
 /// Takes an id, so only indexed files can be opened.
 #[tauri::command]
 async fn open_item(id: i64, folder: bool) -> Reply<()> {
     let file = open_index()?.file(id).map_err(fail)?;
-    match file.path.parent() {
-        Some(parent) if folder => xdg_open(parent),
-        _ => xdg_open(&file.path),
-    }
+    if folder { platform::reveal(&file.path) } else { platform::open(&file.path) }
 }
 
 #[tauri::command]
@@ -706,6 +673,7 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
 
 fn main() {
     // GNOME starts the app this way to ask for search results. No window, no single-instance check.
+    #[cfg(target_os = "linux")]
     if std::env::args().any(|a| a == "--search-provider") {
         if let Err(e) = provider::run() {
             eprintln!("search provider: {e}");
