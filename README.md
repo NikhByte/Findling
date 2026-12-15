@@ -5,7 +5,7 @@ and screenshots on your own computer, and nothing is sent anywhere.
 
 ![Searching "timeout" finds the words inside a screenshot and in a text note; the match is boxed on the image](docs/media/search-screenshot.png)
 
-First release, v0.1.0 (see [PLAN.md](PLAN.md)). Linux only for now.
+Version 0.4.0 (see [PLAN.md](PLAN.md)). Linux only for now.
 
 ## What it does
 
@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/06a9712d-864e-45d0-b1af-bd9a50aacd99
 Download the `.deb` from the [releases page](https://github.com/NikhByte/Findling/releases), then:
 
 ```bash
-sudo apt install ./Findling_0.1.0_amd64.deb
+sudo apt install ./Findling_0.4.0_amd64.deb
 ```
 
 It includes the text recognition models and pulls in `poppler-utils`.
