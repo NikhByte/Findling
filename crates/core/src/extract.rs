@@ -10,7 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ocr::Ocr;
 
-const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "html", "htm", "json", "csv"];
+const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "csv", "html", "htm", "json", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css"];
+/// Text-like files that are mostly code or data, left out unless the user asks for them.
+pub const CODE_EXTENSIONS: &[&str] = &["json", "html", "htm", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css"];
+/// A folder holding one of these is a software project.
+pub const PROJECT_MARKERS: &[&str] = &[
+    ".git", "package.json", "Cargo.toml", "pyproject.toml", "go.mod", "pom.xml", "composer.json", "Gemfile",
+    "requirements.txt", "build.gradle", "CMakeLists.txt",
+];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const MAX_PDF_PAGES: usize = 100;
 /// A PDF page with less embedded text than this is treated as a scan.
@@ -22,6 +29,16 @@ pub enum Kind {
     Text,
     Pdf,
     Image,
+}
+
+pub fn is_code(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| CODE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+pub fn is_project(dir: &Path) -> bool {
+    PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
 }
 
 impl Kind {
@@ -81,8 +98,13 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
         Kind::Image => {
             let image = open_image(path)?;
             let lines = ocr.context("text recognition is not available")?.read(image.to_rgb8())?;
+            let mut body = join(std::slice::from_ref(&lines));
+            for code in qr_codes(&image) {
+                body.push_str("\nQR code: ");
+                body.push_str(&code);
+            }
             Ok(Extracted {
-                body: join(std::slice::from_ref(&lines)),
+                body,
                 thumb: Some(thumbnail(&image)?),
                 pages: vec![lines],
             })
@@ -94,6 +116,17 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
 /// Decodes by content, so a wrongly named file still opens. Limits guard against huge images.
 fn open_image(path: &Path) -> Result<DynamicImage> {
     Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+}
+
+/// Whatever QR codes the picture holds, as text.
+fn qr_codes(image: &DynamicImage) -> Vec<String> {
+    let mut prepared = rqrr::PreparedImage::prepare(image.to_luma8());
+    prepared
+        .detect_grids()
+        .iter()
+        .filter_map(|grid| grid.decode().ok())
+        .map(|(_, content)| content)
+        .collect()
 }
 
 fn thumbnail(image: &DynamicImage) -> Result<Vec<u8>> {

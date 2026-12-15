@@ -1,22 +1,47 @@
 //! Findling's index: watch chosen folders, store their text in SQLite, search it.
 
 pub mod extract;
+pub mod library;
 pub mod ocr;
+pub mod query;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use walkdir::{DirEntry, WalkDir};
 
 pub use extract::{Kind, TextLine};
+use query::Query;
 use ocr::Ocr;
 
 const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__", "venv"];
 const SNIPPET_CHARS: usize = 160;
+/// With this many exact matches, related and near words are not needed.
+const ENOUGH: usize = 8;
+const MAX_NEAR: usize = 8;
+
+fn add_words(db: &Connection, text: &str) -> Result<()> {
+    let mut insert = db.prepare_cached("INSERT OR IGNORE INTO vocab (word) VALUES (?1)")?;
+    for word in query::vocabulary(text).collect::<HashSet<_>>() {
+        insert.execute([word])?;
+    }
+    Ok(())
+}
+
+/// Whole words only (a plural `s` aside), or "bill" would match "billion".
+fn has_word(text: &str, word: &str) -> bool {
+    let ends = |rest: &str| !rest.starts_with(char::is_alphanumeric);
+    text.match_indices(word).any(|(at, found)| {
+        let after = &text[at + found.len()..];
+        !text[..at].chars().next_back().is_some_and(char::is_alphanumeric)
+            && (ends(after) || after.strip_prefix('s').is_some_and(ends))
+    })
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
@@ -25,6 +50,9 @@ pub struct IndexReport {
     pub unchanged: usize,
     pub removed: usize,
     pub failed: usize,
+    /// Left out as code or data files, and as software project folders.
+    pub skipped_code: usize,
+    pub skipped_projects: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,13 +63,103 @@ pub struct Hit {
     /// Seconds since 1970.
     pub modified: i64,
     pub snippet: String,
+    /// What to highlight: the typed words and any stand-ins that matched.
+    pub terms: Vec<String>,
+    /// Set when the file matched through a related or near word.
+    pub via: Option<String>,
+    /// Near-identical screenshots folded into this one.
+    pub similar: usize,
+    /// Percent of the best result in this search; none when there are no words to rank by.
+    pub score: Option<u8>,
+    /// How often each word was found in the file.
+    pub counts: Vec<(String, usize)>,
+    /// How many of the typed words this file has, out of how many were typed.
+    pub matched: usize,
+    pub total: usize,
+    #[serde(skip)]
+    pub look: Option<Look>,
     #[serde(skip)]
     pub thumb: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum Sort {
+    /// Best match first; newest first when there are no words.
+    #[default]
+    Best,
+    Newest,
+    Oldest,
+    Name,
+}
+
+/// What makes two screenshots near-identical: a coarse look and the same words.
+#[derive(Debug, Clone)]
+pub struct Look {
+    hash: u64,
+    words: HashSet<String>,
+}
+
+impl Look {
+    fn new(thumb: &[u8], body: &str) -> Option<Self> {
+        let small = image::load_from_memory(thumb)
+            .ok()?
+            .resize_exact(9, 8, image::imageops::FilterType::Triangle)
+            .to_luma8();
+        let mut hash = 0u64;
+        for y in 0..8 {
+            for x in 0..8 {
+                hash = hash << 1 | u64::from(small.get_pixel(x, y)[0] > small.get_pixel(x + 1, y)[0]);
+            }
+        }
+        // The file name is the first line, and differs between copies.
+        let words = body.lines().skip(1).flat_map(str::split_whitespace).map(str::to_lowercase).collect();
+        Some(Self { hash, words })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        let shared = self.words.intersection(&other.words).count();
+        let all = self.words.union(&other.words).count();
+        (self.hash ^ other.hash).count_ones() <= 8 && (all == 0 || shared * 10 >= all * 8)
+    }
+}
+
+/// What the sidebar narrows a search to.
+#[derive(Debug, Default)]
+pub struct Scope<'a> {
+    pub kind: Option<&'a str>,
+    /// Only files inside this folder.
+    pub folder: Option<&'a str>,
+    pub sort: Sort,
+    /// Fold near-identical screenshots into one result.
+    pub group: bool,
+    pub mode: Mode,
+    /// Also list files that have only some of the words, after those with all.
+    pub partial: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// Every word must be found.
+    #[default]
+    All,
+    /// One word is enough.
+    Any,
+    /// The words as one phrase.
+    Phrase,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WordCount {
+    pub word: String,
+    /// Files that contain it, under the same filters.
+    pub files: usize,
 }
 
 /// A rectangle as fractions of the page size.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Mark {
+    /// Which typed word this is, for colouring.
+    pub term: usize,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -98,11 +216,65 @@ impl Index {
                  size INTEGER NOT NULL,
                  failed INTEGER NOT NULL,
                  pages TEXT NOT NULL,
-                 thumb BLOB
+                 thumb BLOB,
+                 hash TEXT
              );
-             CREATE VIRTUAL TABLE IF NOT EXISTS texts USING fts5(body, tokenize = 'trigram');",
+             CREATE VIRTUAL TABLE IF NOT EXISTS texts USING fts5(body, tokenize = 'trigram');
+             CREATE TABLE IF NOT EXISTS saved (query TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS excluded (path TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;",
         )?;
-        Ok(Self { db })
+        let mut index = Self { db };
+        // An index made before content hashes existed gets the column.
+        let has_hash = index
+            .db
+            .prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'hash'")?
+            .exists([])?;
+        if !has_hash {
+            index.db.execute("ALTER TABLE files ADD COLUMN hash TEXT", [])?;
+        }
+        index.upgrade()?;
+        Ok(index)
+    }
+
+    /// An index made by 0.1 has no word list yet. Build it from the stored text, once.
+    fn upgrade(&mut self) -> Result<()> {
+        let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        if version(&self.db)? >= 2 {
+            return Ok(());
+        }
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if version(&tx)? < 2 {
+            let mut bodies = tx.prepare("SELECT body FROM texts")?;
+            let mut rows = bodies.query([])?;
+            while let Some(row) = rows.next()? {
+                add_words(&tx, &row.get::<_, String>(0)?)?;
+            }
+            drop(rows);
+            drop(bodies);
+            tx.execute_batch("PRAGMA user_version = 2")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn saved(&self) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare("SELECT query FROM saved ORDER BY rowid")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_saved(&self, query: &str, keep: bool) -> Result<()> {
+        let sql = if keep {
+            "INSERT OR IGNORE INTO saved (query) VALUES (?1)"
+        } else {
+            "DELETE FROM saved WHERE query = ?1"
+        };
+        self.db.execute(sql, [query.trim()])?;
+        Ok(())
     }
 
     /// Remembers a folder or a single file to keep indexed.
@@ -171,12 +343,23 @@ impl Index {
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
             .collect::<rusqlite::Result<_>>()?;
 
+        let excluded = self.excluded()?;
+        let include_code = self.setting("include_code")?.as_deref() == Some("true");
+        let skipped_projects = std::cell::Cell::new(0);
         for root in &roots {
-            let walk = WalkDir::new(root)
-                .into_iter()
-                .filter_entry(|e| e.depth() == 0 || !is_skipped(e));
+            let walk = WalkDir::new(root).into_iter().filter_entry(|e| {
+                if e.depth() > 0 && !include_code && e.file_type().is_dir() && extract::is_project(e.path()) {
+                    skipped_projects.set(skipped_projects.get() + 1);
+                    return false;
+                }
+                (e.depth() == 0 || !is_skipped(e)) && !excluded.iter().any(|x| e.path().starts_with(x))
+            });
             for entry in walk.filter_map(Result::ok) {
                 if !entry.file_type().is_file() {
+                    continue;
+                }
+                if !include_code && extract::is_code(entry.path()) {
+                    report.skipped_code += 1;
                     continue;
                 }
                 // Paths are stored as text; a name that is not UTF-8 cannot round-trip.
@@ -206,13 +389,24 @@ impl Index {
             }
         }
 
+        report.skipped_projects = skipped_projects.get();
+        let mut project_dirs: HashMap<PathBuf, bool> = HashMap::new();
+        let mut in_project = |file: &Path| -> bool {
+            let Some(root) = roots.iter().find(|r| file.starts_with(r)) else { return false };
+            file.ancestors().skip(1).take_while(|d| *d != Path::new(root) && d.starts_with(root)).any(|d| {
+                *project_dirs.entry(d.to_path_buf()).or_insert_with(|| extract::is_project(d))
+            })
+        };
+
         // Drop what is gone. A missing root (say, an unplugged drive) keeps its entries.
         let absent: Vec<&String> = roots.iter().filter(|r| !Path::new(r).exists()).collect();
         for (path, (id, _, _)) in &known {
             let file = Path::new(path);
             let kept_for_later = absent.iter().any(|r| file.starts_with(r));
             let orphan = !roots.iter().any(|r| file.starts_with(r));
-            if !kept_for_later && (orphan || matches!(file.try_exists(), Ok(false))) {
+            // What the rules now leave out is forgotten too; the files stay on disk.
+            let ruled_out = !include_code && (extract::is_code(file) || in_project(file));
+            if !kept_for_later && (orphan || ruled_out || matches!(file.try_exists(), Ok(false))) {
                 self.delete(*id)?;
                 report.removed += 1;
             }
@@ -227,14 +421,21 @@ impl Index {
                 break;
             }
             // A broken file must not stop the rest.
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                extract::extract(Path::new(&item.path), item.kind, ocr)
-            }));
-            let (data, failed) = match outcome {
-                Ok(Ok(data)) => (data, false),
-                _ => (extract::Extracted::default(), true),
+            // The same picture under another name, or moved, is not read again.
+            let hash = hash_of(Path::new(&item.path), item.kind, item.size);
+            let (data, failed) = match hash.as_deref().and_then(|h| self.reusable(h, &item.path)) {
+                Some(data) => (data, false),
+                None => {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        extract::extract(Path::new(&item.path), item.kind, ocr)
+                    }));
+                    match outcome {
+                        Ok(Ok(data)) => (data, false),
+                        _ => (extract::Extracted::default(), true),
+                    }
+                }
             };
-            self.store(&item, &data, failed)?;
+            self.store(&item, &data, failed, hash.as_deref())?;
             match (failed, item.old) {
                 (true, _) => report.failed += 1,
                 (false, Some(_)) => report.updated += 1,
@@ -244,7 +445,7 @@ impl Index {
         Ok(report)
     }
 
-    fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: bool) -> Result<()> {
+    fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: bool, hash: Option<&str>) -> Result<()> {
         let pages = serde_json::to_string(&data.pages)?;
         let tx = self.db.transaction()?;
         if let Some(id) = item.old {
@@ -253,9 +454,9 @@ impl Index {
         }
         // An updated file keeps its id, so an open window still points at it.
         tx.execute(
-            "INSERT INTO files (id, path, kind, mtime, size, failed, pages, thumb)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![item.old, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb],
+            "INSERT INTO files (id, path, kind, mtime, size, failed, pages, thumb, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![item.old, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash],
         )?;
         // The file name is searchable too.
         let name = Path::new(&item.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
@@ -264,8 +465,42 @@ impl Index {
             "INSERT INTO texts (rowid, body) VALUES (?1, ?2)",
             params![id, format!("{name}\n{}", data.body)],
         )?;
+        add_words(&tx, &data.body)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Text already read from another file with the same content.
+    fn reusable(&self, hash: &str, path: &str) -> Option<extract::Extracted> {
+        self.db
+            .query_row(
+                "SELECT files.pages, files.thumb, texts.body FROM files JOIN texts ON texts.rowid = files.id
+                 WHERE files.hash = ?1 AND files.failed = 0 AND files.path != ?2 LIMIT 1",
+                params![hash, path],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, String>(2)?)),
+            )
+            .ok()
+            .and_then(|(pages, thumb, body)| {
+                // The stored text starts with the file name, which differs.
+                let body = body.split_once('\n').map_or(String::new(), |(_, rest)| rest.to_owned());
+                Some(extract::Extracted { body, pages: serde_json::from_str(&pages).ok()?, thumb })
+            })
+    }
+
+    /// Gives files read before hashes existed their hash, a few at a time. Returns how many remain.
+    pub fn backfill_hashes(&self, batch: usize) -> Result<usize> {
+        let todo: Vec<(i64, String, String, i64)> = self
+            .db
+            .prepare("SELECT id, path, kind, size FROM files WHERE hash IS NULL AND kind != 'text' LIMIT ?1")?
+            .query_map([batch as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, path, kind, size) in &todo {
+            let kind = if kind == "pdf" { Kind::Pdf } else { Kind::Image };
+            // An empty hash marks a file that cannot be hashed, so it is not tried again.
+            let hash = hash_of(Path::new(path), kind, *size).unwrap_or_default();
+            self.db.execute("UPDATE files SET hash = ?1 WHERE id = ?2", params![hash, id])?;
+        }
+        Ok(self.db.query_row("SELECT count(*) FROM files WHERE hash IS NULL AND kind != 'text'", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
     fn delete(&mut self, id: i64) -> Result<()> {
@@ -284,51 +519,242 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Every word must appear somewhere in the file or its name. Partial words match.
+    /// Every word must appear somewhere in the file or its name, and partial words match.
+    /// When that finds little, related and near words are tried too. See `query` for filters.
     /// An empty query lists the newest files.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
-        let words = words(query);
-        // The trigram index needs three characters; shorter words are scanned.
-        let (long, short): (Vec<&String>, Vec<&String>) =
-            words.iter().partition(|w| w.chars().count() >= 3);
+    pub fn search(&self, input: &str, limit: usize) -> Result<Vec<Hit>> {
+        self.search_in(input, &Scope::default(), limit)
+    }
 
-        let mut clauses = vec!["1".to_owned()];
-        let mut args = Vec::new();
-        if !long.is_empty() {
-            clauses.push("texts MATCH ?".to_owned());
-            // Quoting keeps punctuation and words like NOT literal.
-            args.push(
-                long.iter()
-                    .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(" AND "),
+    pub fn search_in(&self, input: &str, scope: &Scope, limit: usize) -> Result<Vec<Hit>> {
+        let hits = self.find(input, scope, limit)?;
+        if !scope.group {
+            return Ok(hits);
+        }
+        let mut kept: Vec<Hit> = Vec::new();
+        for hit in hits {
+            let twin = hit
+                .look
+                .as_ref()
+                .and_then(|look| kept.iter().position(|k| k.look.as_ref().is_some_and(|o| o.matches(look))));
+            match twin {
+                Some(at) => kept[at].similar += 1,
+                None => kept.push(hit),
+            }
+        }
+        Ok(kept)
+    }
+
+    fn find(&self, input: &str, scope: &Scope, limit: usize) -> Result<Vec<Hit>> {
+        let mut query = query::parse(input);
+        if scope.mode == Mode::Phrase && query.words.len() > 1 {
+            query.words = vec![query.words.join(" ")];
+        }
+        let any = query.any || scope.mode == Mode::Any;
+        let exact: Vec<Vec<String>> = query.words.iter().map(|w| vec![w.clone()]).collect();
+        let mut hits = self.matching(&query, scope, &exact, any, limit)?;
+
+        if scope.partial && !any && query.words.len() > 1 {
+            let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
+            let mut some: Vec<Hit> = self
+                .matching(&query, scope, &exact, true, limit)?
+                .into_iter()
+                .filter(|h| !seen.contains(&h.id))
+                .collect();
+            // The most words first; a stable sort keeps the ranking among equals.
+            some.sort_by_key(|h| std::cmp::Reverse(h.matched));
+            hits.extend(some.into_iter().take(limit.saturating_sub(hits.len())));
+            return Ok(hits);
+        }
+        // Stand-in words only make sense for single words.
+        if hits.len() >= ENOUGH || query.words.is_empty() || query.words.iter().any(|w| w.contains(' ')) {
+            return Ok(hits);
+        }
+
+        let mut choices = exact;
+        for (word, options) in query.words.iter().zip(&mut choices) {
+            options.extend(query::related(word));
+            options.extend(self.near(word)?);
+        }
+        if choices.iter().all(|c| c.len() == 1) {
+            return Ok(hits);
+        }
+        let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
+        for hit in self.matching(&query, scope, &choices, any, limit)? {
+            if hits.len() < limit && !seen.contains(&hit.id) && hit.via.is_some() {
+                hits.push(hit);
+            }
+        }
+        Ok(hits)
+    }
+
+    /// For each typed word, how many files contain it under the same filters.
+    pub fn word_counts(&self, input: &str, scope: &Scope) -> Result<Vec<WordCount>> {
+        let query = query::parse(input);
+        let (clauses, args) = filters(&query, scope);
+        let mut counts = Vec::new();
+        for word in &query.words {
+            let mut clauses = clauses.clone();
+            let mut args = args.clone();
+            if word.chars().count() >= 3 {
+                clauses.push("texts MATCH ?".to_owned());
+                args.push(format!("\"{}\"", word.replace('"', "\"\"")).into());
+            } else {
+                clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
+                args.push(word.clone().into());
+            }
+            let sql = format!(
+                "SELECT count(*) FROM texts JOIN files ON files.id = texts.rowid WHERE {}",
+                clauses.join(" AND ")
             );
+            let files: i64 = self.db.query_row(&sql, params_from_iter(args), |r| r.get(0))?;
+            counts.push(WordCount { word: word.clone(), files: files as usize });
         }
-        for word in short {
-            clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
-            args.push(word.clone());
+        Ok(counts)
+    }
+
+    /// Words in the index that are one slip away from a typed one.
+    fn near(&self, word: &str) -> Result<Vec<String>> {
+        let length = word.chars().count() as i64;
+        if length < 4 {
+            return Ok(Vec::new());
         }
-        let order = if long.is_empty() { "files.mtime DESC" } else { "bm25(texts), files.mtime DESC" };
+        let mut statement = self
+            .db
+            .prepare("SELECT word FROM vocab WHERE length(word) BETWEEN ?1 AND ?2")?;
+        let found = statement
+            .query_map([length - 2, length + 2], |r| r.get::<_, String>(0))?
+            .filter_map(|w| w.ok())
+            .filter(|w| query::is_near(word, w))
+            .take(MAX_NEAR)
+            .collect();
+        Ok(found)
+    }
+
+    /// Files containing, for every typed word, that word or one of its stand-ins.
+    fn matching(
+        &self,
+        query: &Query,
+        scope: &Scope,
+        choices: &[Vec<String>],
+        any: bool,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
+        let (mut clauses, mut args) = filters(query, scope);
+        let mut full_text = Vec::new();
+        for options in choices {
+            // The trigram index needs three characters; shorter words are scanned.
+            if options[0].chars().count() >= 3 {
+                let alternatives: Vec<String> = options
+                    .iter()
+                    .filter(|o| o.chars().count() >= 3)
+                    // Quoting keeps punctuation and words like NOT literal.
+                    .map(|o| format!("\"{}\"", o.replace('"', "\"\"")))
+                    .collect();
+                full_text.push(format!("({})", alternatives.join(" OR ")));
+            } else if !any {
+                clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
+                args.push(options[0].clone().into());
+            }
+        }
+        let ranked = !full_text.is_empty();
+        if ranked {
+            clauses.push("texts MATCH ?".to_owned());
+            args.push(full_text.join(if any { " OR " } else { " AND " }).into());
+        }
+        let order = match scope.sort {
+            Sort::Best if ranked => "bm25(texts), files.mtime DESC",
+            Sort::Best | Sort::Newest => "files.mtime DESC",
+            Sort::Oldest => "files.mtime ASC",
+            // The first line of the stored text is the file name.
+            Sort::Name => "lower(substr(texts.body, 1, instr(texts.body, char(10)))), files.path",
+        };
+        let score = if ranked { "bm25(texts)" } else { "NULL" };
         let sql = format!(
-            "SELECT files.id, files.path, files.kind, files.mtime, files.thumb, texts.body
+            "SELECT files.id, files.path, files.kind, files.mtime, files.thumb, texts.body, {score}
              FROM texts JOIN files ON files.id = texts.rowid
-             WHERE {} ORDER BY {order} LIMIT {limit}",
+             WHERE {} ORDER BY {order}",
             clauses.join(" AND ")
         );
         let mut statement = self.db.prepare(&sql)?;
-        let hits = statement
-            .query_map(params_from_iter(args), |r| {
-                let body: String = r.get(5)?;
-                Ok(Hit {
-                    id: r.get(0)?,
-                    path: r.get(1)?,
-                    kind: r.get(2)?,
-                    modified: r.get::<_, i64>(3)? / 1_000_000_000,
-                    thumb: r.get(4)?,
-                    snippet: snippet(&body, &words),
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut rows = statement.query(params_from_iter(args))?;
+        let mut hits = Vec::new();
+        let mut raw: Vec<Option<f64>> = Vec::new();
+        let total = choices.len();
+        let inspect = total > 0 || !query.exclude.is_empty() || query.near.is_some();
+        while let Some(row) = rows.next()? {
+            if hits.len() == limit {
+                break;
+            }
+            let body: String = row.get(5)?;
+            let lower = if inspect { body.to_lowercase() } else { String::new() };
+            let mut terms = Vec::new();
+            let mut via = Vec::new();
+            let mut counts = Vec::new();
+            let mut matched = 0;
+            for options in choices {
+                let typed = &options[0];
+                let found = if options.len() == 1 && !any {
+                    Some(typed.clone())
+                } else if lower.contains(typed.as_str()) {
+                    Some(typed.clone())
+                } else {
+                    options[1..].iter().find(|o| has_word(&lower, o)).inspect(|o| via.push((*o).clone())).cloned()
+                };
+                if let Some(term) = found {
+                    counts.push((term.clone(), lower.matches(term.as_str()).count()));
+                    terms.push(term);
+                    matched += 1;
+                }
+            }
+            if total > 0 && (if any { matched == 0 } else { matched < total }) {
+                continue;
+            }
+            if query.exclude.iter().any(|x| lower.contains(x.as_str()))
+                || query.near.is_some_and(|span| !terms.is_empty() && !query::within(&lower, &terms, span))
+                || (query.has_link && !query::contains_link(&body))
+                || (query.has_email && !query::contains_email(&body))
+                || (query.has_secret && !query::contains_secret(&body))
+                || (query.has_qr && !body.contains("\nQR code: "))
+            {
+                continue;
+            }
+            let thumb: Option<Vec<u8>> = row.get(4)?;
+            let kind: String = row.get(2)?;
+            let look = match (&thumb, scope.group && kind == "image") {
+                (Some(thumb), true) => Look::new(thumb, &body),
+                _ => None,
+            };
+            raw.push(row.get(6)?);
+            hits.push(Hit {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                kind,
+                modified: row.get::<_, i64>(3)? / 1_000_000_000,
+                similar: 0,
+                score: None,
+                counts,
+                matched,
+                total,
+                look,
+                thumb,
+                snippet: snippet(&body, &terms),
+                via: (!via.is_empty()).then(|| via.join(", ")),
+                terms,
+            });
+        }
+        // Scores are negative, and the more negative the better. Show them against the best one.
+        let best = raw.iter().flatten().copied().fold(0.0_f64, f64::min);
+        if best < 0.0 {
+            for (hit, score) in hits.iter_mut().zip(&raw) {
+                let Some(score) = score else { continue };
+                let mut percent = score / best * 100.0 * (hit.matched.max(1) as f64 / hit.total.max(1) as f64);
+                if hit.via.is_some() {
+                    percent *= 0.6;
+                }
+                hit.score = Some(percent.round().clamp(1.0, 100.0) as u8);
+            }
+        }
         Ok(hits)
     }
 
@@ -353,11 +779,51 @@ impl Index {
     }
 }
 
-pub fn words(query: &str) -> Vec<String> {
-    query.split_whitespace().map(str::to_lowercase).collect()
+/// Rough relative width of a character in a proportional font.
+/// The conditions that do not depend on the words: type, folders and dates.
+fn filters(query: &Query, scope: &Scope) -> (Vec<String>, Vec<Value>) {
+    let mut clauses = vec!["1".to_owned()];
+    let mut args: Vec<Value> = Vec::new();
+    if let Some(kind) = query.kind {
+        clauses.push("files.kind = ?".to_owned());
+        args.push(kind.to_owned().into());
+    }
+    for folder in &query.folders {
+        // A folder anywhere in the path whose name starts with what was typed.
+        let escaped = folder.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        clauses.push("files.path LIKE ? ESCAPE '\\'".to_owned());
+        args.push(format!("%/{escaped}%/%").into());
+    }
+    for (bound, comparison) in [(query.from, ">="), (query.until, "<")] {
+        if let Some(seconds) = bound {
+            clauses.push(format!("files.mtime {comparison} ?"));
+            args.push(seconds.saturating_mul(1_000_000_000).into());
+        }
+    }
+    for (bound, column, comparison) in [
+        (query.min_size, "files.size", ">="),
+        (query.max_size, "files.size", "<="),
+        (query.min_pages, "json_array_length(files.pages)", ">="),
+        (query.max_pages, "json_array_length(files.pages)", "<="),
+    ] {
+        if let Some(limit) = bound {
+            clauses.push(format!("{column} {comparison} ?"));
+            args.push((limit as i64).into());
+        }
+    }
+    if let Some(kind) = scope.kind {
+        clauses.push("files.kind = ?".to_owned());
+        args.push(kind.to_owned().into());
+    }
+    if let Some(folder) = scope.folder {
+        // Every path inside sorts between "folder/" and "folder0", as '0' follows '/'.
+        clauses.push("files.path >= ? AND files.path < ?".to_owned());
+        args.push(format!("{folder}/").into());
+        args.push(format!("{folder}0").into());
+    }
+    (clauses, args)
 }
 
-/// Rough relative width of a character in a proportional font.
 fn glyph_width(c: char) -> f32 {
     match c {
         'i' | 'j' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' => 0.5,
@@ -380,17 +846,16 @@ pub fn marks(lines: &[TextLine], words: &[String]) -> Vec<Mark> {
             widths.push(widths.last().unwrap() + glyph_width(c));
         }
         let total = widths.last().unwrap().max(1.0);
-        for word in words {
+        for (term, word) in words.iter().enumerate() {
             for (at, found) in lower.match_indices(word.as_str()) {
                 let first = lower[..at].chars().count();
                 let start = widths[first] / total;
                 let share = (widths[first + found.chars().count()] - widths[first]) / total;
-                marks.push(Mark {
-                    x: line.x0 + (line.x1 - line.x0) * start,
-                    y: line.y0,
-                    w: (line.x1 - line.x0) * share,
-                    h: line.y1 - line.y0,
-                });
+                // The estimate can be off by part of a letter, so leave some room each side.
+                let room = (line.x1 - line.x0) / lower.chars().count().max(1) as f32 * 0.5;
+                let left = (line.x0 + (line.x1 - line.x0) * start - room).max(line.x0);
+                let right = (line.x0 + (line.x1 - line.x0) * (start + share) + room).min(line.x1);
+                marks.push(Mark { term, x: left, y: line.y0, w: right - left, h: line.y1 - line.y0 });
             }
         }
     }
@@ -412,6 +877,13 @@ fn snippet(body: &str, words: &[String]) -> String {
         .unwrap_or_else(|| name.to_owned())
         .trim()
         .to_owned()
+}
+
+fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {
+    if kind == Kind::Text || size > 30_000_000 {
+        return None;
+    }
+    Some(blake3::hash(&std::fs::read(path).ok()?).to_hex().to_string())
 }
 
 fn is_skipped(entry: &DirEntry) -> bool {
