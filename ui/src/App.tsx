@@ -1,66 +1,139 @@
+import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fileName, folderName, shortDate, type Card, type Library, type Preview } from './api';
+import { duration, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
+import { FilterBar } from './FilterBar';
+import { Grid } from './Grid';
+import { MatchCrop } from './MatchCrop';
+import { isFilter, tokens } from './queryTokens';
+import { useStored } from './stored';
 import { Highlight } from './Highlight';
 import { PreviewPane } from './PreviewPane';
+import { Settings } from './Settings';
+import { Sidebar, type Scope } from './Sidebar';
 
 const BADGE = { text: 'TXT', pdf: 'PDF', image: 'IMG' };
+const PAGE = 120;
 
 export default function App() {
   const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<Scope>({ kind: null, folder: null });
+  const [sort, setSort] = useState('best');
+  const [limit, setLimit] = useState(PAGE);
   const [cards, setCards] = useState<Card[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [page, setPage] = useState<number | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [library, setLibrary] = useState<Library | null>(null);
-  const [showFolders, setShowFolders] = useState(false);
+  const [overview, setOverview] = useState<Overview | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [viewing, setViewing] = useState(false);
+  const [trashing, setTrashing] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [undo, setUndo] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [picked, setPicked] = useState<number[]>([]);
+  const [version, setVersion] = useState('');
   const input = useRef<HTMLInputElement>(null);
+  const [density, setDensity] = useStored<string>('density', 'comfortable');
+  const [listWidth, setListWidth] = useStored<number>('listWidth', 380);
+  const [tile, setTile] = useStored<number>('tile', 220);
+  const [mode, setMode] = useStored<string>('mode', 'all');
+  const [minScore, setMinScore] = useStored<number>('minScore', 0);
+  const [partial, setPartial] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [took, setTook] = useState<number | null>(null);
+  const [tipSeen, setTipSeen] = useStored<number>('tipSeen', 0);
+  const [counts, setCounts] = useState<WordCount[]>([]);
 
   const report = useCallback((e: unknown) => setError(String(e)), []);
-
-  const refreshLibrary = useCallback(() => {
-    invoke<Library>('library').then(setLibrary).catch(report);
+  const reload = useCallback(() => {
+    invoke<Overview>('overview').then(setOverview).catch(report);
   }, [report]);
+  const run = useCallback(
+    (command: string, args?: Record<string, unknown>) => invoke(command, args).then(reload).catch(report),
+    [reload, report],
+  );
 
   useEffect(() => {
-    refreshLibrary();
-    const timer = window.setInterval(refreshLibrary, 1000);
+    reload();
+    getVersion().then(setVersion).catch(() => {});
+    const timer = window.setInterval(reload, 1500);
     return () => window.clearInterval(timer);
-  }, [refreshLibrary]);
+  }, [reload]);
 
-  // Search again as the index grows.
-  const files = library?.files ?? 0;
+  const theme = overview?.settings.theme ?? 'system';
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+  const view = overview?.settings.view ?? 'list';
+  const grid = view === 'grid';
+  const group = overview?.settings.group !== 'false';
+
+  // Search again as the index or the sidebar choice changes.
+  const files = overview?.counts.all ?? 0;
   useEffect(() => {
     let stale = false;
-    invoke<Card[]>('search', { query })
-      .then((found) => {
+    const started = performance.now();
+    setLoading(true);
+    invoke<Card[]>('search', { query, kind: scope.kind, folder: scope.folder, sort, group, mode, partial, limit })
+      .then((all) => {
         if (stale) return;
+        setTook(Math.round(performance.now() - started));
+        setLoading(false);
+        const found = minScore ? all.filter((c) => c.score === null || c.score >= minScore) : all;
         setCards(found);
         setSelected((id) => (found.some((c) => c.id === id) ? id : (found[0]?.id ?? null)));
       })
-      .catch(report);
+      .catch((e) => {
+        setLoading(false);
+        report(e);
+      });
     return () => {
       stale = true;
     };
-  }, [query, files, report]);
+  }, [query, scope, sort, group, mode, partial, minScore, limit, files, report]);
 
+  useEffect(() => setLimit(PAGE), [query, scope, sort, mode, partial]);
+  useEffect(() => setPartial(false), [query, scope, mode]);
   useEffect(() => {
-    setPage(null);
+    let stale = false;
+    invoke<WordCount[]>('word_counts', { query, kind: scope.kind, folder: scope.folder })
+      .then((found) => !stale && setCounts(found))
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [query, scope, files]);
+  const dropWord = (word: string) =>
+    setQuery(query.replace(/"[^"]*"|\S+/g, (token) => (token.replace(/"/g, '').toLowerCase() === word ? '' : token)).replace(/\s+/g, ' ').trimStart());
+  const scored = cards.some((c) => c.score !== null);
+  useEffect(() => setViewing(false), [query, scope, view]);
+  useEffect(() => setPage(null), [selected, query]);
+  useEffect(() => {
+    setPicked([]);
     setCopied(false);
-  }, [selected, query]);
+  }, [selected, query, page]);
 
-  const modified = cards.find((c) => c.id === selected)?.modified;
+  // Only when the selection moves, so that refreshes do not pull a scrolled list back.
   useEffect(() => {
-    if (selected === null) {
+    document.querySelector('[data-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [selected, view, viewing]);
+
+  const card = cards.find((c) => c.id === selected);
+  const modified = card?.modified;
+  // A string, so an unchanged list does not reload the preview.
+  const terms = JSON.stringify(card?.terms ?? []);
+  const previewing = !grid || viewing;
+  useEffect(() => {
+    if (selected === null || !previewing) {
       setPreview(null);
       return;
     }
     let stale = false;
-    invoke<Preview>('preview', { id: selected, query, page })
+    invoke<Preview>('preview', { id: selected, terms: JSON.parse(terms), page })
       .then((p) => {
         if (!stale) setPreview(p);
       })
@@ -72,17 +145,55 @@ export default function App() {
     return () => {
       stale = true;
     };
-  }, [selected, query, page, modified, report]);
+  }, [selected, terms, page, modified, previewing, report]);
 
-  const add = useCallback(
-    (paths: string[]) => invoke('add_paths', { paths }).then(refreshLibrary).catch(report),
-    [refreshLibrary, report],
-  );
-  const pick = (folders: boolean) => invoke('pick', { folders }).then(refreshLibrary).catch(report);
-  const open = (id: number, folder: boolean) => invoke('open_item', { id, folder }).catch(report);
-  const copy = () => {
-    if (preview?.text) navigator.clipboard.writeText(preview.text).then(() => setCopied(true)).catch(report);
+  const say = (text: string) => {
+    setNotice(text);
+    window.setTimeout(() => setNotice(''), 2500);
   };
+  const add = useCallback((paths: string[]) => run('add_paths', { paths }), [run]);
+  const pick = (folders: boolean) => run('pick', { folders });
+  const open = (id: number, folder: boolean) => invoke('open_item', { id, folder }).catch(report);
+  const copy = (withSource = false) => {
+    let text = picked.length ? picked.map((i) => preview?.boxes[i]?.text ?? '').join('\n') : preview?.text;
+    if (text && withSource && preview) {
+      const where = preview.page_count > 1 ? `, page ${preview.page}` : '';
+      text = text.trimEnd() + `\n\n(${fileName(preview.path)}${where})`;
+    }
+    if (text) navigator.clipboard.writeText(text).then(() => setCopied(true)).catch(report);
+  };
+  const copyPath = () => {
+    const path = card?.path;
+    if (path) navigator.clipboard.writeText(path).then(() => say('Path copied')).catch(report);
+  };
+  const copyImage = () =>
+    preview &&
+    invoke('copy_image', { id: preview.id, page: preview.page })
+      .then(() => say('Image copied'))
+      .catch(report);
+  const trash = (id: number) => {
+    const path = cards.find((c) => c.id === id)?.path ?? null;
+    setTrashing(null);
+    setViewing(false);
+    invoke('trash_item', { id })
+      .then(() => {
+        setCards((current) => current.filter((c) => c.id !== id));
+        setSelected(null);
+        setUndo(path);
+        window.setTimeout(() => setUndo((now) => (now === path ? null : now)), 10000);
+        reload();
+      })
+      .catch(report);
+  };
+  const removeRoot = (path: string) => {
+    setScope({ kind: scope.kind, folder: null });
+    run('remove_root', { path });
+  };
+  const exclude = (path: string) => {
+    setScope({ kind: scope.kind, folder: null });
+    run('set_excluded', { path, exclude: true }).then(() => say('Folder left out. Settings can include it again.'));
+  };
+  const setting = (key: string, value: string) => run('set_setting', { key, value });
 
   useEffect(() => {
     const stop = getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -95,21 +206,51 @@ export default function App() {
   }, [add]);
 
   const onKeyDown = (e: KeyboardEvent) => {
+    if (trashing !== null) {
+      // While asking, only Enter and Escape do anything.
+      e.preventDefault();
+      if (e.key === 'Enter') trash(trashing);
+      else if (e.key === 'Escape') setTrashing(null);
+      return;
+    }
+    if (e.ctrlKey && e.key === ',') {
+      setShowSettings((v) => !v);
+      return;
+    }
+    if (showSettings) {
+      if (e.key === 'Escape') setShowSettings(false);
+      return;
+    }
     // Typing anywhere goes to the search box, even after a clicked button has disappeared.
     if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) input.current?.focus();
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const searchSelection = input.current?.value.slice(input.current.selectionStart ?? 0, input.current.selectionEnd ?? 0);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || (grid && !viewing && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))) {
       e.preventDefault();
       const at = cards.findIndex((c) => c.id === selected);
-      const next = cards[Math.max(0, Math.min(cards.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))];
+      // In the grid, up and down move by a row.
+      const columns = grid && !viewing ? Math.max(1, Math.floor((window.innerWidth - 240) / 202)) : 1;
+      const step = { ArrowUp: -columns, ArrowDown: columns, ArrowLeft: -1, ArrowRight: 1 }[e.key as 'ArrowUp'];
+      const next = cards[Math.max(0, Math.min(cards.length - 1, at + step))];
       if (next) setSelected(next.id);
     } else if (e.key === 'Enter' && e.target === input.current && selected !== null) {
-      open(selected, e.ctrlKey);
+      if (grid && !viewing && !e.ctrlKey) setViewing(true);
+      else open(selected, e.ctrlKey);
+    } else if (e.key === 'Delete' && e.ctrlKey && selected !== null) {
+      e.preventDefault();
+      setTrashing(selected);
+    } else if (e.key === 'g' && e.ctrlKey) {
+      e.preventDefault();
+      setting('view', grid ? 'list' : 'grid');
     } else if (e.key === 'Escape') {
-      if (showFolders) setShowFolders(false);
+      if (picked.length) setPicked([]);
+      else if (viewing) setViewing(false);
       else if (query) setQuery('');
+      else if (scope.kind || scope.folder) setScope({ kind: null, folder: null });
       else invoke('close_window').catch(report);
-    } else if (e.key === 'c' && e.ctrlKey && !window.getSelection()?.toString() && !input.current?.value.slice(input.current.selectionStart ?? 0, input.current.selectionEnd ?? 0)) {
-      copy();
+    } else if (e.key.toLowerCase() === 'c' && e.ctrlKey && !window.getSelection()?.toString() && !searchSelection) {
+      // Otherwise the browser's own copy of nothing replaces ours.
+      e.preventDefault();
+      copy(e.shiftKey);
     }
   };
 
@@ -119,8 +260,74 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  const status = library?.status;
-  const empty = library !== null && library.roots.length === 0;
+  const status = overview?.status;
+  const saved = overview?.saved ?? [];
+  const isSaved = saved.includes(query.trim());
+
+  const previewPane =
+    preview && preview.id === selected ? (
+      <PreviewPane
+        key={preview.id}
+        preview={preview}
+        words={card?.terms ?? []}
+        picked={picked}
+        onPick={(lines) => { setPicked(lines); setCopied(false); }}
+        onPage={setPage}
+        onOpen={(folder) => open(preview.id, folder)}
+        onCopy={() => copy(false)}
+        onCopySource={() => copy(true)}
+        copied={copied}
+        onCopyPath={copyPath}
+        onCopyImage={copyImage}
+        onTrash={() => setTrashing(preview.id)}
+        onBack={grid ? () => setViewing(false) : undefined}
+      />
+    ) : (
+      <section className="flex-1" />
+    );
+
+  const more = cards.length >= limit && (
+    <button className="button m-3 self-center" onClick={() => setLimit((n) => n + PAGE)}>Show more</button>
+  );
+  const hasFilters = tokens(query).some(isFilter);
+  const link = 'underline cursor-pointer text-(--accent)';
+  const nothing = loading ? (
+    <div className="p-3 space-y-3" aria-busy="true">
+      {[0, 1, 2].map((i) => (
+        <div key={i} className="flex gap-3 animate-pulse">
+          <div className="w-12 h-12 rounded-md bg-(--soft)" />
+          <div className="flex-1 space-y-2 pt-1">
+            <div className="h-3 w-1/2 rounded bg-(--soft)" />
+            <div className="h-3 w-5/6 rounded bg-(--soft)" />
+          </div>
+        </div>
+      ))}
+    </div>
+  ) : query || hasFilters || scope.kind || scope.folder ? (
+    <div className="px-4 py-6 text-sm text-(--dim) space-y-2">
+      <p className="text-(--ink) font-medium">No matches.</p>
+      <ul className="text-xs list-disc pl-4 space-y-1.5">
+        {hasFilters && (
+          <li><button className={link} onClick={() => setQuery(tokens(query).filter((t) => !isFilter(t)).join(' '))}>Remove the filters</button></li>
+        )}
+        {(scope.kind || scope.folder) && (
+          <li><button className={link} onClick={() => setScope({ kind: null, folder: null })}>Search all files</button></li>
+        )}
+        {counts.length > 1 && mode === 'all' && (
+          <li>
+            <button className={link} onClick={() => setPartial(true)}>Show files with only some of the words</button>
+            {' '}or <button className={link} onClick={() => setMode('any')}>match any word</button>
+          </li>
+        )}
+        {minScore > 0 && <li><button className={link} onClick={() => setMinScore(0)}>Show weaker matches too</button></li>}
+        <li>Fewer or shorter words match more. Similar spellings are tried when there are few exact matches.</li>
+      </ul>
+    </div>
+  ) : (
+    <p className="px-4 py-6 text-sm text-(--dim)">
+      {overview?.roots.length ? (status?.indexing ? 'Reading your files…' : 'No files here.') : 'Add a folder to begin: use the buttons on the left, or drop one on this window.'}
+    </p>
+  );
 
   return (
     <div className="h-screen flex flex-col overflow-hidden">
@@ -133,33 +340,36 @@ export default function App() {
           ref={input}
           autoFocus
           aria-label="Search"
-          placeholder="Search your documents and screenshots"
+          placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { setQuery(e.target.value); setShowSettings(false); }}
           className="flex-1 min-w-0 bg-transparent text-base outline-none! px-1"
         />
-        <button className="button primary" onClick={() => pick(true)}>Add folder</button>
-        <button className="button" onClick={() => pick(false)}>Add files</button>
-        <button className="button" aria-expanded={showFolders} onClick={() => setShowFolders((v) => !v)}>Folders</button>
-      </header>
-
-      {showFolders && library && (
-        <div className="border-b border-(--line) bg-(--soft) px-4 py-3 text-xs space-y-1.5">
-          {library.roots.length === 0 && <div className="text-(--dim)">Nothing added yet.</div>}
-          {library.roots.map((root) => (
-            <div key={root} className="flex items-center gap-3">
-              <span className="truncate flex-1">{root}</span>
-              <button
-                className="button"
-                onClick={() => invoke('remove_root', { path: root }).then(() => { refreshLibrary(); setCards([]); setQuery(''); setSelected(null); }).catch(report)}
-              >
-                Stop indexing
-              </button>
-            </div>
-          ))}
-          <div className="text-(--dim)">Removing a folder only forgets it here. Your files are never changed or deleted.</div>
+        {query.trim() && (
+          <button className="button" aria-pressed={isSaved} onClick={() => run('set_saved', { query: query.trim(), keep: !isSaved })}>
+            {isSaved ? '★ Saved' : '☆ Save'}
+          </button>
+        )}
+        <select aria-label="Sort by" className="button" value={sort} onChange={(e) => setSort(e.target.value)}>
+          <option value="best">{query ? 'Best match' : 'Recent'}</option>
+          <option value="newest">Newest</option>
+          <option value="oldest">Oldest</option>
+          <option value="name">Name</option>
+        </select>
+        <button
+          className={`button ${group ? 'primary' : ''}`}
+          aria-pressed={group}
+          title="Fold near-identical screenshots into one result"
+          onClick={() => setting('group', String(!group))}
+        >
+          ≈ Group
+        </button>
+        <div className="flex">
+          <button className={`button rounded-r-none! ${grid ? '' : 'primary'}`} onClick={() => setting('view', 'list')}>List</button>
+          <button className={`button rounded-l-none! ${grid ? 'primary' : ''}`} onClick={() => setting('view', 'grid')}>Grid</button>
         </div>
-      )}
+        <button className={`button ${showSettings ? 'primary' : ''}`} onClick={() => setShowSettings((v) => !v)}>⚙ Settings</button>
+      </header>
 
       {(error || status?.problem) && (
         <div role="alert" className="flex gap-3 px-4 py-2 text-xs text-red-600 border-b border-(--line)">
@@ -168,69 +378,236 @@ export default function App() {
         </div>
       )}
 
-      {empty ? (
-        <main className="flex-1 flex flex-col items-center justify-center gap-4 text-center px-8">
-          <h1 className="text-2xl font-semibold">Find anything you have read or captured</h1>
-          <p className="text-sm text-(--dim) max-w-md">
-            Add folders or files, or drop them on this window. Text, PDFs and screenshots are read on this computer and nothing is sent anywhere.
-          </p>
-          <div className="flex flex-wrap justify-center gap-2">
-            {library.suggestions.map((path) => (
-              <button key={path} className="button" onClick={() => add([path])}>Add {path.replace(/^\/home\/[^/]+/, '~')}</button>
-            ))}
-            <button className="button primary" onClick={() => pick(true)}>Choose a folder…</button>
-          </div>
-        </main>
-      ) : (
-        <main className="flex-1 flex min-h-0">
-          <ul className="w-[340px] shrink-0 overflow-auto border-r border-(--line)">
-            {cards.map((card) => (
-              <li key={card.id}>
-                <button
-                  ref={card.id === selected ? (el) => el?.scrollIntoView({ block: 'nearest' }) : undefined}
-                  onClick={() => { setSelected(card.id); input.current?.focus(); }}
-                  onDoubleClick={() => open(card.id, false)}
-                  className={`w-full flex gap-3 text-left px-3 py-2.5 border-l-3 cursor-pointer ${card.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
-                >
-                  <div className="w-12 h-12 shrink-0 rounded-md overflow-hidden bg-(--soft) border border-(--line) flex items-center justify-center text-[10px] font-semibold text-(--dim)">
-                    {card.thumb ? <img src={card.thumb} alt="" className="w-full h-full object-cover" /> : BADGE[card.kind]}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium"><Highlight text={fileName(card.path)} query={query} /></div>
-                    <div className="truncate text-xs text-(--dim)"><Highlight text={card.snippet} query={query} /></div>
-                    <div className="truncate text-[11px] text-(--dim) opacity-80">{shortDate(card.modified)} · {folderName(card.path)}</div>
-                  </div>
+      <div className="flex-1 flex min-h-0">
+        {overview && !showSettings && (
+          <Sidebar
+            overview={overview}
+            scope={scope}
+            onScope={setScope}
+            onAdd={pick}
+            onAddPath={(path) => add([path])}
+            onExclude={exclude}
+            onRemoveRoot={removeRoot}
+            onOpenFolder={(path) => invoke('open_path', { path }).catch(report)}
+          />
+        )}
+
+        {showSettings && overview ? (
+          <Settings
+            overview={overview}
+            version={version}
+            onClose={() => setShowSettings(false)}
+            onSetting={setting}
+            onAutostart={(on) => run('set_autostart', { on })}
+            onAdd={pick}
+            onRemoveRoot={removeRoot}
+            onRestore={(path) => run('set_excluded', { path, exclude: false })}
+            onRescan={(reread, clear) => run('rescan', { reread, clear }).then(() => say('Reading started'))}
+            onOpenData={() => invoke('open_path', { path: overview.data_dir }).catch(report)}
+          />
+        ) : (
+          <div className="flex-1 min-w-0 flex flex-col">
+            <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 border-b border-(--line) text-xs">
+              {saved.map((text) => (
+                <span key={text} className="flex items-center rounded-full bg-(--soft) border border-(--line)">
+                  <button className="pl-3 pr-1 py-0.5 cursor-pointer" onClick={() => setQuery(text)}>★ {text}</button>
+                  <button className="pr-2 pl-1 py-0.5 cursor-pointer text-(--dim)" aria-label={`Remove saved search ${text}`} onClick={() => run('set_saved', { query: text, keep: false })}>×</button>
+                </span>
+              ))}
+              <FilterBar query={query} onChange={(next) => { setQuery(next); input.current?.focus(); }} />
+              {scope.folder && (
+                <button className="rounded-full bg-(--accent) text-white px-2.5 py-0.5 cursor-pointer" onClick={() => setScope({ ...scope, folder: null })}>
+                  {tilde(scope.folder)} ×
                 </button>
-              </li>
-            ))}
-            {cards.length === 0 && (
-              <li className="px-4 py-6 text-sm text-(--dim)">{query ? 'No matches.' : 'Reading your files…'}</li>
+              )}
+              <span className="ml-auto flex items-center gap-2 text-(--dim)">
+                {(scored || minScore > 0) && (
+                  <span className="flex items-center gap-1">
+                    Relevance
+                    <span className="flex rounded-md overflow-hidden border border-(--line)">
+                      {[[0, 'Any'], [40, 'Good'], [70, 'Strong']].map(([value, label]) => (
+                        <button key={value} title={value ? `${value}% or more of the best result` : 'Show everything'} aria-pressed={minScore === value} onClick={() => setMinScore(Number(value))} className={`px-2 py-0.5 cursor-pointer ${minScore === value ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
+                      ))}
+                    </span>
+                  </span>
+                )}
+                {grid ? (
+                  <label className="flex items-center gap-1.5">
+                    Size
+                    <input type="range" min={140} max={360} step={10} value={tile} onChange={(e) => setTile(Number(e.target.value))} className="w-24 accent-(--accent)" />
+                  </label>
+                ) : (
+                  <span className="flex rounded-md overflow-hidden border border-(--line)">
+                    {[['compact', 'S'], ['comfortable', 'M'], ['large', 'L']].map(([id, label]) => (
+                      <button key={id} title={`${id} results`} aria-pressed={density === id} onClick={() => setDensity(id)} className={`px-2 py-0.5 cursor-pointer ${density === id ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
+                    ))}
+                  </span>
+                )}
+              </span>
+              <span className="text-(--dim) whitespace-nowrap">{cards.length}{cards.length >= limit ? '+' : ''} shown{took !== null && ` · ${took} ms`}</span>
+            </div>
+
+            {counts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-(--line) text-xs">
+                {counts.map((c, i) => (
+                  <span key={c.word} className="flex items-center rounded-full border pl-2.5 pr-1 py-0.5 gap-1.5" style={{ borderColor: `var(--m${i % 5})` }}>
+                    <span className="font-medium">{c.word.includes(' ') ? `"${c.word}"` : c.word}</span>
+                    <span className={`tabular-nums ${c.files === 0 ? "text-red-600 font-semibold" : "text-(--dim)"}`} title={c.files === 0 ? "No file contains this word" : undefined}>{c.files}</span>
+                    <button className="cursor-pointer text-(--dim) hover:text-(--accent) px-1" aria-label={`Remove ${c.word}`} onClick={() => dropWord(c.word)}>×</button>
+                  </span>
+                ))}
+                {counts.length > 1 && (
+                  <>
+                    <span className="flex rounded-md overflow-hidden border border-(--line)" title="How the words combine">
+                      {[['all', 'All words'], ['any', 'Any word'], ['phrase', 'Exact phrase']].map(([id, label]) => (
+                        <button key={id} aria-pressed={mode === id} onClick={() => setMode(id)} className={`px-2 py-0.5 cursor-pointer ${mode === id ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
+                      ))}
+                    </span>
+                    <span className="text-(--dim)">
+                      {mode === 'all' ? `${cards.length}${cards.length >= limit ? '+' : ''} files have all the words` : mode === 'any' ? 'files with any of the words' : 'files with the words in this order'}
+                    </span>
+                    {mode === 'all' && (
+                      <button className={`underline cursor-pointer ${partial ? 'text-(--accent)' : 'text-(--dim)'}`} onClick={() => setPartial(!partial)}>
+                        {partial ? 'Hide files with only some' : 'Also show files with only some of the words'}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             )}
-          </ul>
-          {preview && preview.id === selected ? (
-            <PreviewPane key={preview.id} preview={preview} query={query} onPage={setPage} onOpen={(folder) => open(preview.id, folder)} onCopy={copy} copied={copied} />
-          ) : (
-            <section className="flex-1" />
-          )}
-        </main>
-      )}
+
+            {!query && tipSeen < 1 && cards.length > 0 && (
+              <div className="flex items-center gap-3 px-3 py-1.5 border-b border-(--line) bg-(--soft) text-xs">
+                <span className="flex-1">
+                  Tip: several words must all match. Use "quotes" for a phrase, -word to leave one out, and the Filters above to narrow by date, type or size. Ctrl+G switches to a grid.
+                </span>
+                <button className="cursor-pointer text-(--dim) hover:text-(--accent)" onClick={() => setTipSeen(1)}>Got it</button>
+              </div>
+            )}
+
+            <main className="flex-1 flex min-h-0">
+              {grid && !viewing ? (
+                <div className="flex-1 overflow-auto flex flex-col">
+                  {cards.length === 0 ? nothing : <Grid size={tile} cards={cards} selected={selected} onSelect={(id) => { setSelected(id); input.current?.focus(); }} onView={(id) => { setSelected(id); setViewing(true); }} />}
+                  {more}
+                </div>
+              ) : (
+                <>
+                  {!grid && (
+                    <>
+                    <ul className="shrink-0 overflow-auto flex flex-col" style={{ width: listWidth }}>
+                      {cards.map((item) => (
+                        <li key={item.id} className="border-b border-(--line)/60">
+                          <button
+                            data-selected={item.id === selected}
+                            onClick={() => { setSelected(item.id); input.current?.focus(); }}
+                            onDoubleClick={() => open(item.id, false)}
+                            className={`w-full flex flex-col gap-2 text-left px-3 py-2.5 border-l-3 cursor-pointer ${item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
+                          >
+                            <div className="flex gap-3 w-full">
+                              <div className="w-12 h-12 shrink-0 rounded-md overflow-hidden bg-(--soft) border border-(--line) flex items-center justify-center text-[10px] font-semibold text-(--dim)">
+                                {item.thumb ? <img src={item.thumb} alt="" className="w-full h-full object-contain" /> : BADGE[item.kind]}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="truncate flex-1 text-sm font-medium"><Highlight text={fileName(item.path)} words={item.terms} /></span>
+                                  {item.score !== null && <span title="Match, compared with the best result" className="shrink-0 rounded-full border border-(--line) bg-(--soft) px-1.5 text-[11px] tabular-nums">{item.score}%</span>}
+                                </div>
+                                <div className={`text-xs text-(--dim) ${density === 'compact' ? 'truncate' : density === 'large' ? 'line-clamp-3' : 'line-clamp-2'}`}><Highlight text={item.snippet} words={item.terms} /></div>
+                                {item.counts.length > 0 && (
+                                  <div className="truncate text-[11px] text-(--dim)">
+                                    {item.counts.map(([word, n]) => `${word} ×${n}`).join(' · ')}
+                                    {item.matched < item.total && ` · ${item.matched} of ${item.total} words`}
+                                  </div>
+                                )}
+                                {item.similar > 0 && <div className="truncate text-[11px] text-(--accent)">+{item.similar} near-identical</div>}
+                                {item.via && <div className="truncate text-[11px] text-(--accent)">similar word: {item.via}</div>}
+                                <div className="truncate text-[11px] text-(--dim) opacity-80">{shortDate(item.modified)} · {folderName(item.path)}</div>
+                              </div>
+                            </div>
+                            {density !== 'compact' && item.kind !== 'text' && (
+                              <MatchCrop card={item} className={density === 'large' ? 'max-h-52' : 'max-h-28'} />
+                            )}
+                          </button>
+                        </li>
+                      ))}
+                      {cards.length === 0 && <li>{nothing}</li>}
+                      {more && <li className="flex justify-center">{more}</li>}
+                    </ul>
+                    <div
+                      role="separator"
+                      aria-label="Resize the list"
+                      className="w-1.5 -mx-0.5 shrink-0 cursor-col-resize border-r border-(--line) hover:bg-(--accent)/40 z-10"
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        const start = { x: e.clientX, width: listWidth };
+                        const move = (ev: PointerEvent) => setListWidth(Math.round(Math.min(720, Math.max(240, start.width + ev.clientX - start.x))));
+                        const stop = () => {
+                          window.removeEventListener('pointermove', move);
+                          window.removeEventListener('pointerup', stop);
+                        };
+                        window.addEventListener('pointermove', move);
+                        window.addEventListener('pointerup', stop);
+                      }}
+                    />
+                    </>
+                  )}
+                  {previewPane}
+                </>
+              )}
+            </main>
+          </div>
+        )}
+      </div>
 
       <footer className="flex items-center gap-3 px-4 py-1.5 border-t border-(--line) text-[11px] text-(--dim)">
-        {status?.indexing && status.total > 0 ? (
+        {status?.paused ? (
+          <span className="text-(--accent)">Reading is paused</span>
+        ) : status?.indexing && status.total > 0 ? (
           <>
             <div className="w-28 h-1 rounded bg-(--line) overflow-hidden">
               <div className="h-full bg-(--accent)" style={{ width: `${(status.done / status.total) * 100}%` }} />
             </div>
-            <span className="truncate">Reading {status.done + 1} of {status.total}: {status.current}</span>
+            <span className="truncate">Reading {status.done + 1} of {status.total}: {status.current}{status.eta !== null && ` · ${duration(status.eta)} left`}</span>
           </>
         ) : (
           <span>
             {files} {files === 1 ? 'file' : 'files'} indexed
-            {!!library?.failed && ` · ${library.failed} could not be read`}
+            {!!overview?.counts.failed && ` · ${overview.counts.failed} could not be read`}
           </span>
         )}
-        <span className="ml-auto whitespace-nowrap">↑↓ move · Enter open · Ctrl+C copy text · Esc clear or close</span>
+        {overview && (
+          <button className="cursor-pointer hover:text-(--accent)" onClick={() => setting('paused', String(!status?.paused))}>
+            {status?.paused ? '▶ Resume' : '❚❚ Pause'}
+          </button>
+        )}
+        {notice && <span className="text-(--ink)">{notice}</span>}
+        {undo && (
+          <span className="text-(--ink)">
+            Moved to the trash.{' '}
+            <button
+              className="underline cursor-pointer text-(--accent)"
+              onClick={() => invoke('undo_trash', { path: undo }).then(() => { setUndo(null); say('Put back'); reload(); }).catch(report)}
+            >
+              Undo
+            </button>
+          </span>
+        )}
+        <span className="ml-auto whitespace-nowrap">Ctrl+G grid · Ctrl+, settings{version && ` · ${version}`}</span>
       </footer>
+
+      {trashing !== null && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center" role="dialog" aria-label="Move to trash">
+          <div className="bg-(--panel) border border-(--line) rounded-xl p-5 max-w-sm text-sm space-y-3">
+            <p className="font-semibold">Move this file to the trash?</p>
+            <p className="text-xs text-(--dim) break-all">{tilde(cards.find((c) => c.id === trashing)?.path ?? '')}</p>
+            <div className="flex justify-end gap-2">
+              <button className="button" onClick={() => setTrashing(null)}>Cancel</button>
+              <button className="button primary" onClick={() => trash(trashing)}>Move to trash</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {dragging && (
         <div className="fixed inset-3 rounded-2xl border-2 border-dashed border-(--accent) bg-(--bg)/90 flex items-center justify-center text-lg font-medium pointer-events-none">

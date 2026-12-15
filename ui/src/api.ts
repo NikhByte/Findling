@@ -4,6 +4,13 @@ export interface Card {
   kind: 'text' | 'pdf' | 'image';
   modified: number;
   snippet: string;
+  terms: string[];
+  via: string | null;
+  similar: number;
+  score: number | null;
+  counts: [string, number][];
+  matched: number;
+  total: number;
   thumb: string | null;
 }
 
@@ -15,22 +22,60 @@ export interface Preview {
   page_count: number;
   match_pages: number[];
   image: string | null;
-  marks: { x: number; y: number; w: number; h: number }[];
+  marks: { term: number; x: number; y: number; w: number; h: number }[];
+  boxes: { text: string; x: number; y: number; w: number; h: number }[];
   lines: { number: number; text: string }[];
   text: string;
+  size: number;
+  modified: number;
 }
 
-export interface Library {
-  roots: string[];
+export interface Crop {
+  image: string;
+  marks: { term: number; x: number; y: number; w: number; h: number }[];
+}
+
+export interface WordCount {
+  word: string;
   files: number;
-  failed: number;
+}
+
+export interface Folder {
+  path: string;
+  name: string;
+  depth: number;
+  count: number;
+  has_children: boolean;
+}
+
+export interface Overview {
+  roots: string[];
+  folders: Folder[];
+  excluded: string[];
+  counts: { all: number; image: number; pdf: number; text: number; failed: number };
   suggestions: string[];
-  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null };
+  saved: string[];
+  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string };
+  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; eta: number | null };
+  autostart: boolean;
+  index_bytes: number;
+  data_dir: string;
+  program: string;
+  skipped_code: number;
+  skipped_projects: number;
 }
 
 export const fileName = (path: string) => path.split('/').pop() ?? path;
 
-export const folderName = (path: string) => path.split('/').slice(0, -1).join('/').replace(/^\/home\/[^/]+/, '~');
+export const tilde = (path: string) => path.replace(/^\/home\/[^/]+/, '~');
+
+export const folderName = (path: string) => tilde(path.split('/').slice(0, -1).join('/'));
 
 export const shortDate = (seconds: number) =>
   new Date(seconds * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+
+export const duration = (seconds: number) =>
+  seconds < 90 ? 'under a minute' : seconds < 5400 ? `about ${Math.round(seconds / 60)} min` : `about ${Math.round(seconds / 3600)} h`;
+
+export const bytes = (n: number) =>
+  n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;

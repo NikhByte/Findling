@@ -1,36 +1,94 @@
-import { useEffect, useRef, useState } from 'react';
-import { fileName, folderName, type Preview } from './api';
+import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { bytes, fileName, folderName, shortDate, type Preview } from './api';
 import { Highlight } from './Highlight';
+import { Menu, MenuItem } from './Menu';
+import { useStored } from './stored';
 
 interface Props {
   preview: Preview;
-  query: string;
+  words: string[];
+  /** Indexes into preview.boxes of the picked lines. */
+  picked: number[];
+  onPick: (picked: number[]) => void;
   onPage: (page: number) => void;
   onOpen: (folder: boolean) => void;
   onCopy: () => void;
+  onCopySource: () => void;
   copied: boolean;
+  onCopyPath: () => void;
+  onCopyImage: () => void;
+  onTrash: () => void;
+  onBack?: () => void;
 }
 
-export function PreviewPane({ preview, query, onPage, onOpen, onCopy, copied }: Props) {
-  const [fullWidth, setFullWidth] = useState(false);
+export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, onCopy, onCopySource, copied, onCopyPath, onCopyImage, onTrash, onBack }: Props) {
+  // 'width' and 'height' fit the picture to the window; a number is a percentage of its real size.
+  const [fit, setFit] = useStored<string>('fit', 'width');
+  const [percent, setPercent] = useStored<number>('percent', 100);
+  const [matchAt, setMatchAt] = useState(0);
+  const picture = useRef<HTMLImageElement>(null);
+  const marks = useRef<(HTMLDivElement | null)[]>([]);
+  const fullWidth = fit === 'percent';
   const first = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
 
-  const showFirstMatch = () => {
-    if (first.current) first.current.scrollIntoView({ block: 'center' });
+  const point = (e: PointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  };
+  const release = () => {
+    if (!drag) return;
+    // A click is a drag with no size, so it picks the one line under the pointer.
+    const [left, right] = [drag.x0, drag.x1].sort((a, b) => a - b);
+    const [top, bottom] = [drag.y0, drag.y1].sort((a, b) => a - b);
+    onPick(
+      preview.boxes.flatMap((b, i) =>
+        b.x <= right && b.x + b.w >= left && b.y <= bottom && b.y + b.h >= top ? [i] : [],
+      ),
+    );
+    setDrag(null);
+  };
+
+  const showMatch = () => {
+    const mark = marks.current[matchAt] ?? first.current;
+    if (mark) mark.scrollIntoView({ block: 'center', inline: 'center' });
     else scroller.current?.scrollTo(0, 0);
   };
-  useEffect(showFirstMatch, [preview, query, fullWidth]);
+  useEffect(() => setMatchAt(0), [preview]);
+  useEffect(showMatch, [preview, fit, percent, matchAt]);
 
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const zoom = (factor: number) => {
+    const shown = picture.current;
+    const now = shown && shown.naturalWidth ? (shown.clientWidth / shown.naturalWidth) * 100 : percent;
+    setPercent(Math.round(Math.min(400, Math.max(10, now * factor))));
+    setFit('percent');
+  };
+  const step = (by: number) => {
+    const count = preview.marks.length;
+    if (count > 0) setMatchAt((now) => (now + by + count) % count);
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'F3') {
+        e.preventDefault();
+        step(e.shiftKey ? -1 : 1);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   const firstLine = preview.lines.find((l) => words.some((w) => l.text.toLowerCase().includes(w)))?.number;
 
   return (
     <section className="flex-1 min-w-0 flex flex-col">
-      <header className="flex items-center gap-3 px-4 py-2.5 border-b border-(--line)">
-        <div className="min-w-0 flex-1">
+      <header className="flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-(--line)">
+        <div className="basis-full min-w-0">
           <div className="truncate text-sm font-semibold">{fileName(preview.path)}</div>
-          <div className="truncate text-xs text-(--dim)">{folderName(preview.path)}</div>
+          <div className="truncate text-xs text-(--dim)">
+            {folderName(preview.path)} · {bytes(preview.size)} · {shortDate(preview.modified)}
+          </div>
         </div>
         {preview.page_count > 1 && (
           <div className="flex items-center gap-1.5 text-xs text-(--dim)">
@@ -42,32 +100,105 @@ export function PreviewPane({ preview, query, onPage, onOpen, onCopy, copied }: 
             <button className="button" aria-label="Next page" disabled={preview.page >= preview.page_count} onClick={() => onPage(preview.page + 1)}>›</button>
           </div>
         )}
-        <button className="button" onClick={onCopy} disabled={!preview.text}>{copied ? 'Copied' : 'Copy text'}</button>
+        {onBack && <button className="button" onClick={onBack}>‹ Grid</button>}
+        {preview.marks.length > 1 && (
+          <div className="flex items-center gap-1.5 text-xs text-(--dim)">
+            <button className="button" aria-label="Previous match" onClick={() => step(-1)}>↑</button>
+            <span className="whitespace-nowrap">match {matchAt + 1} / {preview.marks.length}</span>
+            <button className="button" aria-label="Next match" title="Next match (F3)" onClick={() => step(1)}>↓</button>
+          </div>
+        )}
+        {preview.image && (
+          <div className="flex items-center gap-1">
+            <button className={`button ${fit === 'width' ? 'primary' : ''}`} onClick={() => setFit('width')}>Width</button>
+            <button className={`button ${fit === 'height' ? 'primary' : ''}`} onClick={() => setFit('height')}>Height</button>
+            <button className="button" aria-label="Zoom out" onClick={() => zoom(0.8)}>−</button>
+            <button className={`button ${fit === 'percent' ? 'primary' : ''}`} onClick={() => { setPercent(100); setFit('percent'); }}>
+              {fit === 'percent' ? `${percent}%` : '100%'}
+            </button>
+            <button className="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
+          </div>
+        )}
+        <Menu label={copied ? 'Copied' : 'Copy'}>
+          <MenuItem onClick={onCopy} disabled={!preview.text}>
+            {picked.length ? `Copy ${picked.length} ${picked.length === 1 ? 'line' : 'lines'}` : 'Copy text'}
+          </MenuItem>
+          <MenuItem onClick={onCopySource} disabled={!preview.text}>Copy text with source (Ctrl+Shift+C)</MenuItem>
+          {preview.image && <MenuItem onClick={onCopyImage}>Copy image</MenuItem>}
+          <MenuItem onClick={onCopyPath}>Copy path</MenuItem>
+        </Menu>
         <button className="button" onClick={() => onOpen(true)}>Folder</button>
+        <button className="button" onClick={onTrash}>Trash</button>
         <button className="button primary" onClick={() => onOpen(false)}>Open</button>
       </header>
 
       <div ref={scroller} className="flex-1 overflow-auto p-4">
         {preview.image ? (
           <div
-            className={`relative mx-auto w-fit shadow-lg ${fullWidth ? 'cursor-zoom-out' : 'cursor-zoom-in'}`}
-            onClick={() => setFullWidth((v) => !v)}
+            className="relative mx-auto w-fit shadow-lg cursor-crosshair touch-none"
+            title="Click a line, or drag over several, to copy just that text"
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              const { x, y } = point(e);
+              setDrag({ x0: x, y0: y, x1: x, y1: y });
+            }}
+            onPointerMove={(e) => {
+              if (!drag) return;
+              const { x, y } = point(e);
+              setDrag({ ...drag, x1: x, y1: y });
+            }}
+            onPointerUp={release}
+            onPointerCancel={() => setDrag(null)}
           >
             <img
               src={preview.image}
               alt={fileName(preview.path)}
-              onLoad={showFirstMatch}
+              ref={picture}
+              onLoad={showMatch}
+              draggable={false}
               className="block"
-              style={fullWidth ? { maxWidth: 'none' } : { maxWidth: '100%', maxHeight: 'calc(100vh - 190px)' }}
+              style={
+                fit === 'percent' && picture.current?.naturalWidth
+                  ? { maxWidth: 'none', width: `${(picture.current.naturalWidth * percent) / 100}px` }
+                  : fit === 'height'
+                    ? { maxWidth: '100%', maxHeight: 'calc(100vh - 260px)' }
+                    : { maxWidth: '100%' }
+              }
             />
             {preview.marks.map((m, i) => (
               <div
                 key={i}
-                ref={i === 0 ? first : undefined}
-                className="hit-box"
+                ref={(el) => { marks.current[i] = el; if (i === 0) first.current = el; }}
+                data-t={m.term % 5}
+                className={`hit-box ${i === matchAt ? 'current' : ''}`}
                 style={{ left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, height: `${m.h * 100}%` }}
               />
             ))}
+            {picked.map((i) => {
+              const b = preview.boxes[i];
+              return (
+                b && (
+                  <div
+                    key={`picked-${i}`}
+                    className="absolute bg-sky-500/30 pointer-events-none rounded-sm"
+                    style={{ left: `${b.x * 100}%`, top: `${b.y * 100}%`, width: `${b.w * 100}%`, height: `${b.h * 100}%` }}
+                  />
+                )
+              );
+            })}
+            {drag && (
+              <div
+                className="absolute border border-sky-500 bg-sky-500/10 pointer-events-none"
+                style={{
+                  left: `${Math.min(drag.x0, drag.x1) * 100}%`,
+                  top: `${Math.min(drag.y0, drag.y1) * 100}%`,
+                  width: `${Math.abs(drag.x1 - drag.x0) * 100}%`,
+                  height: `${Math.abs(drag.y1 - drag.y0) * 100}%`,
+                }}
+              />
+            )}
           </div>
         ) : preview.kind !== 'text' ? (
           <p className="text-center text-sm text-(--dim) mt-16">
@@ -79,7 +210,7 @@ export function PreviewPane({ preview, query, onPage, onOpen, onCopy, copied }: 
               <div key={line.number} ref={line.number === firstLine ? first : undefined} className="flex gap-3">
                 <span className="w-10 shrink-0 select-none text-right text-(--dim)">{line.number}</span>
                 <span className="whitespace-pre-wrap break-words min-w-0">
-                  <Highlight text={line.text} query={query} />
+                  <Highlight text={line.text} words={words} />
                 </span>
               </div>
             ))}
