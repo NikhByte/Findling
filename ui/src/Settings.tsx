@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useState, type ReactNode } from 'react';
 import { bytes, tilde, type Overview } from './api';
 
@@ -46,6 +47,8 @@ const KEYS = [
 
 export function Settings({ overview, version, onClose, onSetting, onAutostart, onAdd, onRemoveRoot, onRestore, onRescan, onOpenData }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
+  const [diagnosed, setDiagnosed] = useState(false);
+  const [unreadable, setUnreadable] = useState<string[] | null>(null);
   const { settings, roots, excluded } = overview;
   const theme = settings.theme ?? 'system';
 
@@ -180,6 +183,25 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
             </button>
           </div>
           <p className="text-(--dim)">None of these change your files. Findling {version}.</p>
+        </Section>
+
+        <Section title="Diagnostics">
+          <p className="text-(--dim)">If something is wrong, this copies a short report to paste into a bug report: versions, counts and settings. It has no file names and no file contents, and nothing is sent anywhere.</p>
+          <div className="flex flex-wrap gap-2">
+            <button className="button" onClick={() => invoke<string>('diagnostics').then((t) => navigator.clipboard.writeText(t)).then(() => setDiagnosed(true)).catch(() => {})}>
+              {diagnosed ? 'Copied' : 'Copy diagnostics'}
+            </button>
+            {overview.counts.failed > 0 && (
+              <button className="button" onClick={() => (unreadable ? setUnreadable(null) : invoke<string[]>('unreadable').then(setUnreadable).catch(() => {}))}>
+                {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed} unreadable files`}
+              </button>
+            )}
+          </div>
+          {unreadable && (
+            <ul className="selectable max-h-40 overflow-auto font-mono text-xs space-y-0.5">
+              {unreadable.map((p) => <li key={p} className="truncate" title={p}>{tilde(p)}</li>)}
+            </ul>
+          )}
         </Section>
 
         <Section title="Privacy and what is installed">

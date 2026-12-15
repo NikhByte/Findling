@@ -381,6 +381,15 @@ impl Index {
         Ok(())
     }
 
+    /// Paths of files that could not be read, for the diagnostics list.
+    pub fn failed_paths(&self, limit: usize) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare("SELECT path FROM files WHERE failed = 1 ORDER BY path LIMIT ?1")?
+            .query_map([limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn failed_count(&self) -> Result<usize> {
         let sql = "SELECT count(*) FROM files WHERE failed = 1";
         Ok(self.db.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)

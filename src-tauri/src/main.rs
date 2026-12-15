@@ -572,6 +572,48 @@ fn open_main(app: tauri::AppHandle) {
     }
 }
 
+/// Paths of the files that could not be read.
+#[tauri::command]
+async fn unreadable() -> Reply<Vec<String>> {
+    open_index()?.failed_paths(200).map_err(fail)
+}
+
+/// A plain-text report for a bug report: versions, counts and settings. No file names or contents.
+#[tauri::command]
+async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Reply<String> {
+    let index = open_index()?;
+    let counts = index.counts().map_err(fail)?;
+    let status = indexer.status();
+    let system = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_owned())))
+        .unwrap_or_else(|| std::env::consts::OS.to_owned());
+    let db = default_db_path().map_err(fail)?;
+    let setting = |key: &str| index.setting(key).ok().flatten().unwrap_or_else(|| "default".into());
+    let (vectors, waiting) = index.meaning_progress().map_err(fail)?;
+    Ok(format!(
+        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}\n\
+         Index size: {} bytes\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
+         Text in pictures: {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
+        app.package_info().version,
+        system,
+        std::env::consts::ARCH,
+        index.roots().map_err(fail)?.len(),
+        counts.all, counts.image, counts.pdf, counts.text, counts.failed,
+        std::fs::metadata(&db).map_or(0, |m| m.len()),
+        if status.paused { "paused" } else if status.indexing { "in progress" } else { "idle" },
+        setting("speed"),
+        setting("pause_on_battery"),
+        setting("include_code"),
+        if status.problem.as_deref().is_some_and(|p| p.starts_with("Images are skipped")) { "model missing" } else { "ready" },
+        if status.meaning_ready { "installed" } else { "not installed" },
+        setting("meaning"),
+        vectors,
+        waiting,
+        status.problem.unwrap_or_else(|| "none".into()),
+    ))
+}
+
 /// Words that start with what was typed, for the search box.
 #[tauri::command]
 async fn suggest(prefix: String) -> Reply<Vec<String>> {
@@ -702,7 +744,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, info, suggest, timeline, hide_window, open_main, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, diagnostics, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())
