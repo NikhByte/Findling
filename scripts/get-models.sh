@@ -41,3 +41,13 @@ hub="https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main"
 curl -fsSL "$hub/onnx/model_quantized.onnx" -o "$meaning/model.onnx"
 curl -fsSL "$hub/tokenizer.json" -o "$meaning/tokenizer.json"
 echo "meaning model: $(du -h "$meaning/model.onnx" | cut -f1)"
+
+# Picture model for "red car finds photos of red cars": CLIP ViT-B/32, 8-bit, about 150 MB. Optional.
+# It needs vision.onnx (picture to vector), text.onnx (words to vector) and tokenizer.json.
+pictures="./pictures"
+mkdir -p "$pictures"
+hub="https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main"
+curl -fsSL "$hub/onnx/vision_model_quantized.onnx" -o "$pictures/vision.onnx"
+curl -fsSL "$hub/onnx/text_model_quantized.onnx" -o "$pictures/text.onnx"
+curl -fsSL "$hub/tokenizer.json" -o "$pictures/tokenizer.json"
+echo "picture model: $(du -ch "$pictures"/*.onnx | tail -1 | cut -f1)"

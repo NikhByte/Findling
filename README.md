@@ -144,6 +144,11 @@ When running a plain build, put `det.onnx`, `rec.onnx` and `dict.txt` in
 For meaning search, `scripts/get-models.sh` also fetches an English text model into a `meaning` folder next to those
 files (`model.onnx` and `tokenizer.json`). Without it the app searches by spelling only, and Settings says so.
 
+For picture search (typing `red car` to find photos with no text), the same script fetches a CLIP model into a
+`pictures` folder (`vision.onnx`, `text.onnx`, `tokenizer.json`). Pictures are looked at in the background after
+everything else, and results that look like your words are added after the text matches. Without the model, pictures are
+found by their text only.
+
 ## Tests
 
 ```bash

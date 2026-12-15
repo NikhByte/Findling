@@ -544,3 +544,35 @@ fn suggests_words_and_counts_files_by_month() {
     assert_eq!(names(&index, "date:2026-03"), ["old.txt"]);
     assert_eq!(names(&index, "kettle date:2026-04"), Vec::<String>::new());
 }
+
+/// The picture model, a stand-in that sees only average colour, finds pictures by colour words.
+#[test]
+fn pictures_are_found_by_words() {
+    let (tmp, docs, mut index) = setup();
+    for (name, rgb) in [("a.png", [220u8, 20, 20]), ("b.png", [20, 20, 220]), ("c.png", [20, 220, 20])] {
+        image::RgbImage::from_pixel(64, 64, image::Rgb(rgb)).save(docs.join(name)).unwrap();
+    }
+    for (i, name) in ["a.png", "b.png", "c.png"].iter().enumerate() {
+        let path = docs.join(name).to_string_lossy().into_owned();
+        index
+            .db
+            .execute(
+                "INSERT INTO files (id, path, kind, mtime, size, failed, pages) VALUES (?1, ?2, 'image', 0, 0, 0, '[]')",
+                params![i as i64 + 1, path],
+            )
+            .unwrap();
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pictures");
+    index.set_clip(Some(Arc::new(Clip::load(&dir).unwrap())));
+    assert_eq!(index.embed_pictures(2).unwrap(), 1);
+    assert_eq!(index.embed_pictures(2).unwrap(), 0);
+    for (word, file) in [("red", "a.png"), ("blue", "b.png"), ("green", "c.png")] {
+        let found = index.pictures(word).unwrap();
+        assert_eq!(found.len(), 1, "{word}");
+        assert!(found[0].path.ends_with(file), "{word}: {}", found[0].path);
+        assert_eq!(found[0].score, Some(100));
+    }
+    // Words the model does not know match nothing.
+    assert!(index.pictures("zebra").unwrap().is_empty());
+    drop(tmp);
+}
