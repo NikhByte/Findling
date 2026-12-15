@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod indexer;
+mod provider;
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -596,6 +597,14 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 fn main() {
+    // GNOME starts the app this way to ask for search results. No window, no single-instance check.
+    if std::env::args().any(|a| a == "--search-provider") {
+        if let Err(e) = provider::run() {
+            eprintln!("search provider: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         // Running the command again shows the window, or closes it if it is in front.
         // Bind it to a desktop shortcut.

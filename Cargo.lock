@@ -1508,6 +1508,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "trash",
+ "zbus",
 ]
 
 [[package]]
