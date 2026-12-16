@@ -1,0 +1,35 @@
+# Draft Flatpak manifest. It repackages a built binary, so build the app first:
+#   cargo tauri build --no-bundle   (binary at target/release/findling-app)
+# Not yet built or tested: the Flathub runtimes cannot be reached from the development container.
+app-id: app.findling.desktop
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: findling-app
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Reads the folders you add. Narrow this to specific folders if you prefer.
+  - --filesystem=home:ro
+  # The tray icon and the GNOME search provider.
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --own-name=app.findling.SearchProvider
+modules:
+  - name: findling
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 findling-app /app/bin/findling-app
+      - install -Dm644 app.findling.desktop.metainfo.xml /app/share/metainfo/app.findling.desktop.metainfo.xml
+      - install -Dm644 icon.png /app/share/icons/hicolor/512x512/apps/app.findling.desktop.png
+      - install -Dm644 Findling.desktop /app/share/applications/app.findling.desktop.desktop
+    sources:
+      - type: file
+        path: ../../target/release/findling-app
+      - type: file
+        path: app.findling.desktop.metainfo.xml
+      - type: file
+        path: ../../src-tauri/icons/icon.png
+      - type: file
+        path: Findling.desktop

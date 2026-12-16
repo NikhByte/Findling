@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Findling
+Comment=Search your screenshots, PDFs and documents
+Exec=findling-app
+Icon=app.findling.desktop
+Categories=Utility;
