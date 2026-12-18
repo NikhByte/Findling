@@ -27,7 +27,7 @@ use meaning::Meaning;
 use query::Query;
 use ocr::Ocr;
 
-const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__", "venv"];
+const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__", "venv", "site-packages", "bower_components"];
 const SNIPPET_CHARS: usize = 160;
 /// With this many exact matches, related and near words are not needed.
 const ENOUGH: usize = 8;
@@ -524,6 +524,17 @@ impl Index {
             })
         };
 
+        let mut skipped_dirs: HashMap<PathBuf, bool> = HashMap::new();
+        let mut in_skipped_dir = |file: &Path| -> bool {
+            let Some(root) = roots.iter().find(|r| file.starts_with(r)) else { return false };
+            file.ancestors().skip(1).take_while(|d| *d != Path::new(root) && d.starts_with(root)).any(|d| {
+                *skipped_dirs.entry(d.to_path_buf()).or_insert_with(|| {
+                    let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    name.starts_with('.') || dir_is_skipped(&name, d)
+                })
+            })
+        };
+
         // Drop what is gone. A missing root (say, an unplugged drive) keeps its entries.
         let absent: Vec<&String> = roots.iter().filter(|r| !Path::new(r).exists()).collect();
         for (path, (id, _, _)) in &known {
@@ -531,7 +542,7 @@ impl Index {
             let kept_for_later = absent.iter().any(|r| file.starts_with(r));
             let orphan = !roots.iter().any(|r| file.starts_with(r));
             // What the rules now leave out is forgotten too; the files stay on disk.
-            let ruled_out = !include_code && (extract::is_code(file) || in_project(file));
+            let ruled_out = (!include_code && (extract::is_code(file) || in_project(file))) || in_skipped_dir(file);
             if !kept_for_later && (orphan || ruled_out || matches!(file.try_exists(), Ok(false))) {
                 self.delete(*id)?;
                 report.removed += 1;
@@ -1031,7 +1042,12 @@ fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {
 
 fn is_skipped(entry: &DirEntry) -> bool {
     let name = entry.file_name().to_string_lossy();
-    name.starts_with('.') || (entry.file_type().is_dir() && SKIPPED_DIRS.contains(&name.as_ref()))
+    name.starts_with('.') || (entry.file_type().is_dir() && dir_is_skipped(&name, entry.path()))
+}
+
+/// Build folders, installed libraries and Python virtual environments (whatever they are called).
+fn dir_is_skipped(name: &str, path: &Path) -> bool {
+    SKIPPED_DIRS.contains(&name) || path.join("pyvenv.cfg").is_file()
 }
 
 /// The index holds the text of the user's files, so keep it readable by them only.

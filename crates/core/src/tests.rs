@@ -633,3 +633,33 @@ fn reads_common_code_files_only_when_asked_and_drops_them_when_turned_off() {
     refresh(&mut index);
     assert_eq!(names(&index, "marmot").len(), 7);
 }
+
+#[test]
+fn skips_virtual_environments_and_forgets_ones_already_indexed() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("mine.py"), "# mine kestrel").unwrap();
+    // A virtual environment under any name, and an installed library folder.
+    let env = docs.join("project/env/lib/python3/site-packages/somelib");
+    fs::create_dir_all(&env).unwrap();
+    fs::write(docs.join("project/env/pyvenv.cfg"), "home = /usr/bin").unwrap();
+    fs::write(env.join("lib.py"), "# library kestrel").unwrap();
+    fs::create_dir_all(docs.join("other/site-packages")).unwrap();
+    fs::write(docs.join("other/site-packages/pkg.py"), "# package kestrel").unwrap();
+    fs::write(docs.join("project/app.py"), "# app kestrel").unwrap();
+    index.set_setting("include_code", "true").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "kestrel"), ["app.py", "mine.py"]);
+
+    // Something indexed before the rule existed is forgotten on the next scan, files untouched.
+    let old = docs.join("project/env/lib/stale.py");
+    fs::write(&old, "# stale kestrel").unwrap();
+    index.db.execute("DELETE FROM roots", []).unwrap();
+    index.add_root(&docs.join("project/env/lib")).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "kestrel"), ["stale.py"]);
+    index.db.execute("DELETE FROM roots", []).unwrap();
+    index.add_root(&docs).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "kestrel"), ["app.py", "mine.py"]);
+    assert!(old.exists());
+}
