@@ -43,7 +43,12 @@ export default function App() {
   const [listWidth, setListWidth] = useStored<number>('listWidth', 380);
   const [tile, setTile] = useStored<number>('tile', 220);
   const [mode, setMode] = useStored<string>('mode', 'all');
-  const [minScore, setMinScore] = useStored<number>('minScore', 0);
+  // The relevance choice belongs to the search it was made for: a new search starts at Any, and a
+  // restart does too, so a forgotten Strong can never hide matches.
+  const [relevance, setRelevance] = useState({ query: '', min: 0 });
+  const minScore = relevance.query === query ? relevance.min : 0;
+  const setMinScore = (min: number) => setRelevance({ query, min });
+  const [hidden, setHidden] = useState(0);
   const [partial, setPartial] = useState(false);
   const [loading, setLoading] = useState(true);
   const [took, setTook] = useState<number | null>(null);
@@ -94,6 +99,7 @@ export default function App() {
         setTook(Math.round(performance.now() - started));
         setLoading(false);
         const found = minScore ? all.filter((c) => c.score === null || c.score >= minScore) : all;
+        setHidden(all.length - found.length);
         setCards(found);
         setSelected((id) => (found.some((c) => c.id === id) ? id : (found[0]?.id ?? null)));
       })
@@ -512,6 +518,11 @@ export default function App() {
                         <button key={value} title={value ? `${value}% or more of the best result` : 'Show everything'} aria-pressed={minScore === value} onClick={() => setMinScore(Number(value))} className={`px-2 py-0.5 cursor-pointer ${minScore === value ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
                       ))}
                     </span>
+                    {hidden > 0 && (
+                      <button className="underline cursor-pointer text-(--accent)" onClick={() => setMinScore(0)}>
+                        {hidden} weaker {hidden === 1 ? 'match' : 'matches'} hidden · show
+                      </button>
+                    )}
                   </span>
                 )}
                 {grid ? (
