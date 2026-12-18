@@ -18,6 +18,13 @@ import { Sidebar, type Scope } from './Sidebar';
 const BADGE = { text: 'TXT', pdf: 'PDF', image: 'IMG' };
 const PAGE = 120;
 
+/** What each result size changes: picture, text, spacing and the cut-out of the match. */
+const SIZES: Record<string, { thumb: string; name: string; snippet: string; pad: string; crop: string }> = {
+  compact: { thumb: 'w-9 h-9', name: 'text-sm', snippet: 'text-xs truncate', pad: 'py-1.5', crop: '' },
+  comfortable: { thumb: 'w-14 h-14', name: 'text-sm', snippet: 'text-xs line-clamp-2', pad: 'py-2.5', crop: 'max-h-28' },
+  large: { thumb: 'w-24 h-24', name: 'text-base', snippet: 'text-sm leading-6 line-clamp-4', pad: 'py-4', crop: 'max-h-72' },
+};
+
 export default function App() {
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<Scope>({ kind: null, folder: null });
@@ -620,18 +627,18 @@ export default function App() {
                             onDragStart={(e) => dragFile(e, item.path)}
                             onClick={(e) => click(e, item.id)}
                             onDoubleClick={() => open(item.id, false)}
-                            className={`w-full flex flex-col gap-2 text-left px-3 py-2.5 border-l-3 cursor-pointer ${checked.includes(item.id) ? 'border-(--accent) bg-(--accent)/15' : item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
+                            className={`w-full flex flex-col gap-2 text-left px-3 ${SIZES[density]?.pad ?? SIZES.comfortable.pad} border-l-3 cursor-pointer ${checked.includes(item.id) ? 'border-(--accent) bg-(--accent)/15' : item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
                           >
                             <div className="flex gap-3 w-full">
-                              <div className="w-12 h-12 shrink-0 rounded-md overflow-hidden bg-(--soft) border border-(--line) flex items-center justify-center text-[10px] font-semibold text-(--dim)">
+                              <div className={`${SIZES[density]?.thumb ?? SIZES.comfortable.thumb} shrink-0 rounded-md overflow-hidden bg-(--soft) border border-(--line) flex items-center justify-center text-[10px] font-semibold text-(--dim)`}>
                                 {item.thumb ? <img src={item.thumb} alt="" className="w-full h-full object-contain" /> : BADGE[item.kind]}
                               </div>
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
-                                  <span className="truncate flex-1 text-sm font-medium"><Highlight text={fileName(item.path)} words={item.terms} /></span>
+                                  <span className={`truncate flex-1 font-medium ${SIZES[density]?.name ?? 'text-sm'}`}><Highlight text={fileName(item.path)} words={item.terms} /></span>
                                   {item.score !== null && <span title="Match, compared with the best result" className="shrink-0 rounded-full border border-(--line) bg-(--soft) px-1.5 text-[11px] tabular-nums">{item.score}%</span>}
                                 </div>
-                                <div className={`text-xs text-(--dim) ${density === 'compact' ? 'truncate' : density === 'large' ? 'line-clamp-3' : 'line-clamp-2'}`}><Highlight text={item.snippet} words={item.terms} /></div>
+                                <div className={`text-(--dim) ${SIZES[density]?.snippet ?? SIZES.comfortable.snippet}`}><Highlight text={item.snippet} words={item.terms} /></div>
                                 {item.counts.length > 0 && (
                                   <div className="truncate text-[11px] text-(--dim)">
                                     {item.counts.map(([word, n]) => `${word} ×${n}`).join(' · ')}
@@ -644,7 +651,7 @@ export default function App() {
                               </div>
                             </div>
                             {density !== 'compact' && item.kind !== 'text' && (
-                              <MatchCrop card={item} className={density === 'large' ? 'max-h-52' : 'max-h-28'} />
+                              <MatchCrop card={item} className={SIZES[density]?.crop ?? SIZES.comfortable.crop} />
                             )}
                           </button>
                         </li>
