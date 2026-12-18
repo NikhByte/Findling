@@ -25,8 +25,19 @@ interface Props {
 
 export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, onCopy, onCopySource, copied, onCopyPath, onCopyImage, onTrash, onBack }: Props) {
   // 'width' and 'height' fit the picture to the window; a number is a percentage of its real size.
-  const [fit, setFit] = useStored<string>('fit', 'width');
-  const [percent, setPercent] = useStored<number>('percent', 100);
+  // Only Width or Height is remembered. A zoom level applies to the picture it was set on, so the
+  // next picture always opens fitted and never inherits a tiny or huge size.
+  const [fitPref, setFitPref] = useStored<string>('fit', 'width');
+  const [percent, setPercent] = useState(100);
+  const [zoomed, setZoomed] = useState(false);
+  const fit = zoomed ? 'percent' : fitPref === 'height' ? 'height' : 'width';
+  const setFit = (next: string) => {
+    if (next === 'percent') setZoomed(true);
+    else {
+      setZoomed(false);
+      setFitPref(next);
+    }
+  };
   const [matchAt, setMatchAt] = useState(0);
   // The hand tool drags the picture around; a middle-button drag always does.
   const [tool, setTool] = useStored<string>('tool', 'select');
@@ -62,6 +73,10 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
     else scroller.current?.scrollTo(0, 0);
   };
   useEffect(() => setMatchAt(0), [preview]);
+  useEffect(() => {
+    setZoomed(false);
+    setPercent(100);
+  }, [preview.path]);
   useEffect(showMatch, [preview, fit, percent, matchAt]);
 
   const zoom = (factor: number) => {
