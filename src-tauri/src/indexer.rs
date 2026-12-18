@@ -182,11 +182,14 @@ impl Indexer {
                             }
                         }
                     }
-                    Ok(())
+                    Ok(report.problem)
                 });
                 {
                     let mut status = worker.status.lock().unwrap();
-                    status.problem = result.err().map(|e| e.to_string()).or_else(|| missing.clone());
+                    status.problem = match result {
+                        Ok(problem) => problem.or_else(|| missing.clone()),
+                        Err(e) => Some(e.to_string()),
+                    };
                     status.indexing = worker.restart.load(Ordering::SeqCst);
                     status.eta = None;
                 }

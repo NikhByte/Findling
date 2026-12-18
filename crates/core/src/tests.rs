@@ -576,3 +576,34 @@ fn pictures_are_found_by_words() {
     assert!(index.pictures("zebra").unwrap().is_empty());
     drop(tmp);
 }
+
+#[test]
+fn folders_inside_folders_do_not_stop_the_scan() {
+    let (tmp, docs, mut index) = setup();
+    let shots = docs.join("Screenshots");
+    let deep = shots.join("2026/december");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(docs.join("top.txt"), "pinecone top").unwrap();
+    fs::write(shots.join("mid.txt"), "pinecone middle").unwrap();
+    fs::write(deep.join("low.txt"), "pinecone low").unwrap();
+    // The inner folders, and one file inside them, are also added on their own.
+    index.add_root(&shots).unwrap();
+    index.add_root(&deep).unwrap();
+    index.add_root(&deep.join("low.txt")).unwrap();
+
+    let first = refresh(&mut index);
+    assert_eq!(first.added, 3);
+    assert_eq!(names(&index, "pinecone"), ["low.txt", "mid.txt", "top.txt"]);
+
+    // A later scan must not fail on files it already knows, and must still see new ones.
+    fs::write(shots.join("fresh.txt"), "pinecone fresh").unwrap();
+    let second = index.refresh(None, &mut |_, _, _| true).expect("a rescan with nested folders must not fail");
+    assert_eq!((second.added, second.unchanged, second.failed), (1, 3, 0));
+    assert_eq!(names(&index, "pinecone").len(), 4);
+
+    // Taking the outer folder away keeps what the inner ones still cover.
+    index.remove_root(&docs.canonicalize().unwrap().to_string_lossy()).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "pinecone"), ["fresh.txt", "low.txt", "mid.txt"]);
+    drop(tmp);
+}

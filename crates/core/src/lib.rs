@@ -61,6 +61,8 @@ pub struct IndexReport {
     /// Left out as code or data files, and as software project folders.
     pub skipped_code: usize,
     pub skipped_projects: usize,
+    /// The first file that could not be saved, if any; the scan carries on past it.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -463,6 +465,8 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?;
 
         let excluded = self.excluded()?;
+        // Folders can sit inside other added folders, so the same file may be reached twice.
+        let mut visited: HashSet<String> = HashSet::new();
         let include_code = self.setting("include_code")?.as_deref() == Some("true");
         let skipped_projects = std::cell::Cell::new(0);
         for root in &roots {
@@ -485,6 +489,9 @@ impl Index {
                 let (Some(kind), Some(path)) = (Kind::of(entry.path()), entry.path().to_str()) else {
                     continue;
                 };
+                if !visited.insert(path.to_owned()) {
+                    continue;
+                }
                 let Ok(meta) = entry.metadata() else { continue };
                 if meta.len() > kind.limit_for(entry.path()) {
                     continue;
@@ -554,7 +561,11 @@ impl Index {
                     }
                 }
             };
-            self.store(&item, &data, failed, hash.as_deref())?;
+            if let Err(e) = self.store(&item, &data, failed, hash.as_deref()) {
+                report.failed += 1;
+                report.problem.get_or_insert_with(|| format!("Could not save {}: {e}", item.path));
+                continue;
+            }
             match (failed, item.old) {
                 (true, _) => report.failed += 1,
                 (false, Some(_)) => report.updated += 1,
