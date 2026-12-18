@@ -89,7 +89,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
         <Section title="What to index">
           <Toggle
             label="Include code and data files"
-            hint="Files such as .json, .html and .xml, and folders that are software projects. Off keeps results to documents, notes, PDFs and pictures."
+            hint="Source code (.py, .rs, .js, .java and similar), data files such as .json, .html and .xml, and folders that are software projects. Off keeps results to documents, notes, PDFs and pictures."
             on={settings.include_code === 'true'}
             onChange={(on) => onSetting('include_code', String(on))}
           />

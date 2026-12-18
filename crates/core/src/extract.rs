@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ocr::Ocr;
 
-const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "csv", "html", "htm", "json", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css", "eml"];
+const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "csv", "html", "htm", "json", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css", "py", "rs", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp", "cs", "rb", "php", "swift", "sh", "bash", "sql", "jsx", "tsx", "vue", "lua", "pl", "r", "scala", "dart", "gradle", "cfg", "conf", "env", "eml"];
 /// Text-like files that are mostly code or data, left out unless the user asks for them.
-pub const CODE_EXTENSIONS: &[&str] = &["json", "html", "htm", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css"];
+pub const CODE_EXTENSIONS: &[&str] = &["json", "html", "htm", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css", "py", "rs", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp", "cs", "rb", "php", "swift", "sh", "bash", "sql", "jsx", "tsx", "vue", "lua", "pl", "r", "scala", "dart", "gradle", "cfg", "conf", "env"];
 /// A folder holding one of these is a software project.
 pub const PROJECT_MARKERS: &[&str] = &[
     ".git", "package.json", "Cargo.toml", "pyproject.toml", "go.mod", "pom.xml", "composer.json", "Gemfile",

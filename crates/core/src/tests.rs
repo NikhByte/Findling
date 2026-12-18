@@ -607,3 +607,29 @@ fn folders_inside_folders_do_not_stop_the_scan() {
     assert_eq!(names(&index, "pinecone"), ["fresh.txt", "low.txt", "mid.txt"]);
     drop(tmp);
 }
+
+#[test]
+fn reads_common_code_files_only_when_asked_and_drops_them_when_turned_off() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("notes.md"), "marmot notes").unwrap();
+    for (name, body) in [("tool.py", "# marmot"), ("main.rs", "// marmot"), ("run.sh", "# marmot"), ("lib.c", "/* marmot */"), ("App.java", "// marmot"), ("page.tsx", "// marmot")] {
+        fs::write(docs.join(name), body).unwrap();
+    }
+    let off = refresh(&mut index);
+    assert_eq!(names(&index, "marmot"), ["notes.md"]);
+    assert_eq!(off.skipped_code, 6);
+
+    index.set_setting("include_code", "true").unwrap();
+    let on = refresh(&mut index);
+    assert_eq!(on.added, 6);
+    assert_eq!(names(&index, "marmot").len(), 7);
+
+    index.set_setting("include_code", "false").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "marmot"), ["notes.md"]);
+
+    // And on again: they come back, which is what the switch promises.
+    index.set_setting("include_code", "true").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "marmot").len(), 7);
+}
