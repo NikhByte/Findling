@@ -91,3 +91,13 @@ export const dragFile = (e: DragEvent, path: string) => {
   e.dataTransfer.setData('text/plain', path);
   e.dataTransfer.effectAllowed = 'copy';
 };
+
+/** How strongly to draw a match box: 1 for a word with a few matches, fading as it repeats in the file. */
+export const fadeFor = (count: number) => (count <= 5 ? 1 : count <= 15 ? 0.6 : count <= 40 ? 0.35 : 0.2);
+
+/** The fade of every mark, from how many marks its word has in the same picture. */
+export const fades = (marks: { term: number }[]) => {
+  const total = new Map<number, number>();
+  marks.forEach((m) => total.set(m.term, (total.get(m.term) ?? 0) + 1));
+  return marks.map((m) => fadeFor(total.get(m.term) ?? 1));
+};

@@ -123,6 +123,10 @@ export default function App() {
 
   useEffect(() => setLimit(PAGE), [query, scope, sort, mode, partial]);
   useEffect(() => setPartial(false), [query, scope, mode]);
+  // When no file has every word, show the files that have some of them instead of an empty list.
+  useEffect(() => {
+    if (!loading && mode === 'all' && !partial && cards.length === 0 && counts.some((c) => c.files > 0)) setPartial(true);
+  }, [loading, mode, partial, cards.length, counts]);
   useEffect(() => {
     let stale = false;
     invoke<WordCount[]>('word_counts', { query, kind: scope.kind, folder: scope.folder })
@@ -299,8 +303,24 @@ export default function App() {
     // Typing anywhere goes to the search box, even after a clicked button has disappeared.
     if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) input.current?.focus();
     const searchSelection = input.current?.value.slice(input.current.selectionStart ?? 0, input.current.selectionEnd ?? 0);
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || (grid && !viewing && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))) {
+    // Left and Right step through the results, except where they edit text: in the search box they step
+    // only at the very start or end of the typed text, and Alt+Left / Alt+Right always step.
+    const field = document.activeElement as HTMLElement | null;
+    const typing = !!field && (field.tagName === 'INPUT' || field.tagName === 'TEXTAREA' || field.tagName === 'SELECT' || field.isContentEditable);
+    const box = input.current;
+    const atStart = !!box && box.selectionStart === 0 && box.selectionEnd === 0;
+    const atEnd = !!box && box.selectionStart === box.value.length && box.selectionEnd === box.value.length;
+    const sideways = e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+    const mayStep =
+      !sideways ||
+      (grid && !viewing && !typing) ||
+      e.altKey ||
+      !typing ||
+      (field === box && ((e.key === 'ArrowLeft' && atStart) || (e.key === 'ArrowRight' && atEnd)));
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || sideways) && mayStep && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
+      // The suggestions drop over the list; moving through results closes them so the list can be seen.
+      setDropdown(false);
       const at = cards.findIndex((c) => c.id === selected);
       // In the grid, up and down move by a row.
       const columns = grid && !viewing ? Math.max(1, Math.floor((window.innerWidth - 240) / 202)) : 1;
@@ -316,7 +336,8 @@ export default function App() {
     } else if (e.key === 'g' && e.ctrlKey) {
       e.preventDefault();
       setting('view', grid ? 'list' : 'grid');
-    } else if (e.key === 'a' && e.ctrlKey && !query && document.activeElement === input.current) {
+    } else if (e.key === 'a' && e.ctrlKey && cards.length > 0 && (field === box || !typing)) {
+      // Every shown result, with or without a search typed. Triple-click still selects the typed words.
       e.preventDefault();
       setChecked(cards.map((c) => c.id));
     } else if (e.key === 'Escape') {
@@ -361,6 +382,14 @@ export default function App() {
         onCopyImage={copyImage}
         onTrash={() => setTrashing(preview.id)}
         onBack={grid ? () => setViewing(false) : undefined}
+        result={{
+          at: cards.findIndex((c) => c.id === selected),
+          of: cards.length,
+          step: (by) => {
+            const next = cards[cards.findIndex((c) => c.id === selected) + by];
+            if (next) setSelected(next.id);
+          },
+        }}
       />
     ) : (
       <section className="flex-1" />

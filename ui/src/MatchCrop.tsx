@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { Card, Crop } from './api';
+import { fades, type Card, type Crop } from './api';
 
 const cache = new Map<string, Crop | null>();
 
@@ -53,6 +53,7 @@ export function MatchCrop({ card, className = '' }: { card: Card; className?: st
     };
   }, [key, wanted, card.id, card.terms]);
 
+  const cropFades = fades(crop ? crop.marks : []);
   if (!wanted || crop === null) return null;
   return (
     <div ref={box} className={`relative overflow-hidden rounded-md border border-(--line) bg-(--soft) ${className}`}>
@@ -60,7 +61,7 @@ export function MatchCrop({ card, className = '' }: { card: Card; className?: st
         <div className="relative">
           <img src={crop.image} alt="" draggable={false} className="block w-full" />
           {crop.marks.map((m, i) => (
-            <div key={i} className="hit-box" data-t={m.term % 5} style={{ left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, height: `${m.h * 100}%` }} />
+            <div key={i} className="hit-box" data-t={m.term % 5} style={{ left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, height: `${m.h * 100}%`, '--fade': cropFades[i] } as CSSProperties} />
           ))}
         </div>
       ) : (

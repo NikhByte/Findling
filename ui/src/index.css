@@ -52,9 +52,13 @@ mark {
 }
 
 .hit-box {
+  /* A light box that never hides the text. `--fade` is 1 for a word with few matches and falls towards
+     0.2 as the word repeats, so a page full of the same word is not a wall of boxes. */
+  --c: var(--m0);
+  --fade: 1;
   position: absolute;
-  border: 2px solid var(--m0);
-  background: color-mix(in srgb, var(--m0) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c) calc(70% * var(--fade)), transparent);
+  background: color-mix(in srgb, var(--c) calc(16% * var(--fade)), transparent);
   border-radius: 3px;
   pointer-events: none;
 }
@@ -124,15 +128,16 @@ input[type='checkbox']:checked {
 }
 
 .hit-box.current {
-  border-width: 3px;
-  background: color-mix(in srgb, var(--accent) 38%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
+  /* The match you are on is always at full strength. */
+  border: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 mark[data-t='1'] { background: color-mix(in srgb, var(--m1) 30%, transparent); }
-.hit-box[data-t='1'] { border-color: var(--m1); background: color-mix(in srgb, var(--m1) 22%, transparent); }
+.hit-box[data-t='1'] { --c: var(--m1); }
 mark[data-t='2'] { background: color-mix(in srgb, var(--m2) 30%, transparent); }
-.hit-box[data-t='2'] { border-color: var(--m2); background: color-mix(in srgb, var(--m2) 22%, transparent); }
+.hit-box[data-t='2'] { --c: var(--m2); }
 mark[data-t='3'] { background: color-mix(in srgb, var(--m3) 30%, transparent); }
-.hit-box[data-t='3'] { border-color: var(--m3); background: color-mix(in srgb, var(--m3) 22%, transparent); }
+.hit-box[data-t='3'] { --c: var(--m3); }
 mark[data-t='4'] { background: color-mix(in srgb, var(--m4) 30%, transparent); }
-.hit-box[data-t='4'] { border-color: var(--m4); background: color-mix(in srgb, var(--m4) 22%, transparent); }
+.hit-box[data-t='4'] { --c: var(--m4); }
