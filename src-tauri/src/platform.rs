@@ -109,6 +109,58 @@ pub fn copy_image(app: &tauri::AppHandle, rgba: Vec<u8>, width: usize, height: u
     }
 }
 
+/// Puts files on the clipboard so a file manager can paste them. Files that are gone are left out;
+/// returns how many were copied.
+pub fn copy_files(app: &tauri::AppHandle, paths: Vec<PathBuf>) -> Reply<usize> {
+    let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    if paths.is_empty() {
+        return Err("those files are no longer there".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::{TargetEntry, TargetFlags};
+        let uris: Vec<String> = paths
+            .iter()
+            .map(|p| format!("file://{}", p.to_string_lossy().split('/').map(|part| urlencoding(part)).collect::<Vec<_>>().join("/")))
+            .collect();
+        let plain = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
+        let count = paths.len();
+        app.run_on_main_thread(move || {
+            let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+            // GNOME Files, Nemo and Caja read the first; most other programs read the uri list.
+            let targets = [
+                TargetEntry::new("x-special/gnome-copied-files", TargetFlags::empty(), 1),
+                TargetEntry::new("text/uri-list", TargetFlags::empty(), 2),
+                TargetEntry::new("text/plain;charset=utf-8", TargetFlags::empty(), 3),
+            ];
+            clipboard.set_with_data(&targets, move |_, data, info| match info {
+                1 => data.set(&data.target(), 8, format!("copy\n{}", uris.join("\n")).as_bytes()),
+                2 => {
+                    let list: Vec<&str> = uris.iter().map(String::as_str).collect();
+                    data.set_uris(&list);
+                }
+                _ => {
+                    data.set_text(&plain);
+                }
+            });
+        })
+        .map_err(fail)?;
+        Ok(count)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        Err("Copying files is not built for this system yet. Use Copy paths.".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn urlencoding(part: &str) -> String {
+    part.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
 fn exe() -> Reply<PathBuf> {
     std::env::current_exe().map_err(fail)
 }

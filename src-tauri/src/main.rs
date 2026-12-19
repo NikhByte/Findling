@@ -455,6 +455,14 @@ async fn undo_trash(_path: String) -> Reply<()> {
     Err("Restore it from the Trash in Finder".into())
 }
 
+/// Puts the chosen files on the clipboard, so they can be pasted into a file manager.
+#[tauri::command]
+async fn copy_files(ids: Vec<i64>, app: tauri::AppHandle) -> Reply<usize> {
+    let index = open_index()?;
+    let paths = ids.into_iter().filter_map(|id| index.file(id).ok()).map(|f| PathBuf::from(f.path)).collect();
+    platform::copy_files(&app, paths)
+}
+
 /// Puts the picture, or a PDF page, on the clipboard. The web view cannot do this itself.
 #[tauri::command]
 async fn copy_image(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
@@ -746,7 +754,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             search, preview, info, suggest, timeline, hide_window, open_main, unreadable, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
-            trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
+            trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Findling");

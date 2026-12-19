@@ -2,7 +2,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { dragFile, duration, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
+import { dragFile, dragFiles, duration, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
 import { FilterBar } from './FilterBar';
 import { Grid } from './Grid';
 import { MatchCrop } from './MatchCrop';
@@ -240,6 +240,15 @@ export default function App() {
     reload();
   };
   const openChecked = () => checked.forEach((id) => open(id, false));
+  // The files themselves, so Ctrl+V in a file manager pastes them.
+  const copyFilesChecked = () =>
+    invoke<number>('copy_files', { ids: checked })
+      .then((n) => say(n === 1 ? '1 file copied. Paste it in a folder.' : `${n} files copied. Paste them in a folder.`))
+      .catch(report);
+  const copyNames = () => {
+    const names = cards.filter((c) => checked.includes(c.id)).map((c) => fileName(c.path)).join('\n');
+    navigator.clipboard.writeText(names).then(() => say(`${checked.length} names copied`)).catch(report);
+  };
   const copyChecked = () => {
     const paths = cards.filter((c) => checked.includes(c.id)).map((c) => c.path).join('\n');
     navigator.clipboard.writeText(paths).then(() => say(`${checked.length} paths copied`)).catch(report);
@@ -351,7 +360,8 @@ export default function App() {
     } else if (e.key.toLowerCase() === 'c' && e.ctrlKey && !window.getSelection()?.toString() && !searchSelection) {
       // Otherwise the browser's own copy of nothing replaces ours.
       e.preventDefault();
-      copy(e.shiftKey);
+      if (checked.length > 0) copyFilesChecked();
+      else copy(e.shiftKey);
     }
   };
 
@@ -584,6 +594,9 @@ export default function App() {
                   </span>
                 )}
               </span>
+              {cards.length > 1 && checked.length === 0 && (
+                <button className="underline cursor-pointer" title="Select every shown result (Ctrl+A)" onClick={() => setChecked(cards.map((c) => c.id))}>Select all</button>
+              )}
               <span className="text-(--dim) whitespace-nowrap">{cards.length}{cards.length >= limit ? '+' : ''} shown{took !== null && ` · ${took} ms`}</span>
             </div>
 
@@ -640,7 +653,7 @@ export default function App() {
                     <ul className="shrink-0 overflow-auto flex flex-col" style={{ width: listWidth }}>
                       {checked.length > 0 && (
                         <li className="sticky top-0 z-10 flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-white text-xs">
-                          <span className="font-medium">{checked.length} selected</span>
+                          <span className="font-medium">{checked.length} selected of {cards.length}</span>
                           {bulkTrash ? (
                             <>
                               <span>Move {checked.length} files to the trash?</span>
@@ -649,7 +662,10 @@ export default function App() {
                             </>
                           ) : (
                             <>
+                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" title="Copy the files; paste them in a folder" onClick={copyFilesChecked}>Copy files</button>
                               <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyChecked}>Copy paths</button>
+                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyNames}>Copy names</button>
+                              {checked.length < cards.length && <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setChecked(cards.map((c) => c.id))}>Select all {cards.length}</button>}
                               <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={openChecked}>Open</button>
                               <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(true)}>Trash</button>
                               <button className="ml-auto rounded px-2 py-0.5 cursor-pointer underline" onClick={() => setChecked([])}>Clear</button>
@@ -668,7 +684,7 @@ export default function App() {
                             data-selected={item.id === selected}
                             aria-pressed={checked.includes(item.id)}
                             draggable
-                            onDragStart={(e) => dragFile(e, item.path)}
+                            onDragStart={(e) => (checked.length > 1 && checked.includes(item.id) ? dragFiles(e, cards.filter((c) => checked.includes(c.id)).map((c) => c.path)) : dragFile(e, item.path))}
                             onClick={(e) => click(e, item.id)}
                             onDoubleClick={() => open(item.id, false)}
                             className={`w-full flex flex-col gap-2 text-left px-3 ${SIZES[density]?.pad ?? SIZES.comfortable.pad} border-l-3 cursor-pointer ${checked.includes(item.id) ? 'border-(--accent) bg-(--accent)/15' : item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}

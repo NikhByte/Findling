@@ -84,6 +84,23 @@ export const duration = (seconds: number) =>
 export const bytes = (n: number) =>
   n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 
+/** Drags several files at once: one uri per line, and the paths as plain text. */
+export const dragFiles = (e: DragEvent, paths: string[]) => {
+  const uri = (path: string) => 'file://' + path.split('/').map(encodeURIComponent).join('/');
+  e.dataTransfer.setData('text/uri-list', paths.map(uri).join('\r\n'));
+  e.dataTransfer.setData('text/plain', paths.join('\n'));
+  e.dataTransfer.effectAllowed = 'copy';
+  // A small label so it is clear that several files are being carried.
+  if (paths.length > 1) {
+    const badge = document.createElement('div');
+    badge.textContent = `${paths.length} files`;
+    badge.style.cssText = 'position:absolute;top:-1000px;padding:4px 10px;border-radius:999px;background:#e8590c;color:#fff;font:600 12px sans-serif';
+    document.body.appendChild(badge);
+    e.dataTransfer.setDragImage(badge, 10, 10);
+    window.setTimeout(() => badge.remove(), 0);
+  }
+};
+
 /** Lets a result be dragged out of the window into a file manager or another app. */
 export const dragFile = (e: DragEvent, path: string) => {
   const uri = 'file://' + path.split('/').map(encodeURIComponent).join('/');
