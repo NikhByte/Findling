@@ -70,9 +70,15 @@ pub fn lower_priority() {
 pub fn on_battery() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|supply| {
-            std::fs::read_to_string(supply.path().join("status")).is_ok_and(|s| s.trim() == "Discharging")
-        })
+        // Only the computer's own battery counts. USB ports and wireless mice also list themselves here, and a
+        // USB-C port can say "Discharging" while the charger is plugged in.
+        let supplies: Vec<_> = std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().collect();
+        let read = |supply: &std::fs::DirEntry, name: &str| std::fs::read_to_string(supply.path().join(name)).map(|s| s.trim().to_owned()).unwrap_or_default();
+        let plugged = supplies.iter().any(|s| read(s, "type") == "Mains" && read(s, "online") == "1");
+        let draining = supplies
+            .iter()
+            .any(|s| read(s, "type") == "Battery" && read(s, "scope") != "Device" && read(s, "status") == "Discharging");
+        draining && !plugged
     }
     #[cfg(target_os = "macos")]
     {

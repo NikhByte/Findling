@@ -70,6 +70,9 @@ export default function App() {
   const [lookingNow, setLookingNow] = useState(false);
   // The dropdown under the search box opens when it is clicked or typed in, not when the window starts.
   const [dropdown, setDropdown] = useState(false);
+  // True after the arrow keys have stepped through results from the search box, so Left and Right keep stepping
+  // until you type or click in the box again.
+  const stepping = useRef(false);
   const suggestions = useSuggestions(query);
 
   const report = useCallback((e: unknown) => setError(String(e)), []);
@@ -325,11 +328,12 @@ export default function App() {
       (grid && !viewing && !typing) ||
       e.altKey ||
       !typing ||
-      (field === box && ((e.key === 'ArrowLeft' && atStart) || (e.key === 'ArrowRight' && atEnd)));
+      (field === box && (stepping.current || (e.key === 'ArrowLeft' && atStart) || (e.key === 'ArrowRight' && atEnd)));
     if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || sideways) && mayStep && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       // The suggestions drop over the list; moving through results closes them so the list can be seen.
       setDropdown(false);
+      stepping.current = field === box;
       const at = cards.findIndex((c) => c.id === selected);
       // In the grid, up and down move by a row.
       const columns = grid && !viewing ? Math.max(1, Math.floor((window.innerWidth - 240) / 202)) : 1;
@@ -462,8 +466,8 @@ export default function App() {
             aria-label="Search"
             placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
             value={query}
-            onChange={(e) => { setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
-            onClick={() => setDropdown(true)}
+            onChange={(e) => { stepping.current = false; setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
+            onClick={() => { stepping.current = false; setDropdown(true); }}
             onBlur={() => setDropdown(false)}
             onKeyDown={(e) => {
               if (e.key === 'Tab' && suggestions.length && !e.shiftKey) {
