@@ -57,6 +57,8 @@ export default function App() {
   const setMinScore = (min: number) => setRelevance({ query, min });
   const [hidden, setHidden] = useState(0);
   const [partial, setPartial] = useState(false);
+  // Pictures that look like the typed words, listed below the real matches.
+  const [lookalikes, setLookalikes] = useStored<string>('lookalikes', 'on');
   const [loading, setLoading] = useState(true);
   const [took, setTook] = useState<number | null>(null);
   const [tipSeen, setTipSeen] = useStored<number>('tipSeen', 0);
@@ -100,7 +102,7 @@ export default function App() {
     let stale = false;
     const started = performance.now();
     setLoading(true);
-    invoke<Card[]>('search', { query, kind: scope.kind, folder: scope.folder, sort, group, mode, partial, limit })
+    invoke<Card[]>('search', { query, kind: scope.kind, folder: scope.folder, sort, group, mode, partial, limit, lookalikes: lookalikes !== 'off' })
       .then((all) => {
         if (stale) return;
         setTook(Math.round(performance.now() - started));
@@ -117,7 +119,7 @@ export default function App() {
     return () => {
       stale = true;
     };
-  }, [query, scope, sort, group, mode, partial, minScore, limit, files, report]);
+  }, [query, scope, sort, group, mode, partial, minScore, limit, files, lookalikes, report]);
 
   useEffect(() => setLimit(PAGE), [query, scope, sort, mode, partial]);
   useEffect(() => setPartial(false), [query, scope, mode]);
@@ -517,6 +519,14 @@ export default function App() {
                 </button>
               )}
               <span className="ml-auto flex items-center gap-2 text-(--dim)">
+                <button
+                  aria-pressed={lookalikes !== 'off'}
+                  title="Also list pictures that look like the words you typed, below the files that contain them"
+                  onClick={() => setLookalikes(lookalikes === 'off' ? 'on' : 'off')}
+                  className={`rounded-md border border-(--line) px-2 py-0.5 cursor-pointer ${lookalikes !== 'off' ? 'bg-(--accent) text-white' : ''}`}
+                >
+                  Look-alike pictures
+                </button>
                 {(scored || minScore > 0) && (
                   <span className="flex items-center gap-1">
                     Relevance
@@ -618,8 +628,13 @@ export default function App() {
                           )}
                         </li>
                       )}
-                      {cards.map((item) => (
+                      {cards.map((item, at) => (
                         <li key={item.id} className="border-b border-(--line)/60">
+                          {item.via === 'looks like it' && cards[at - 1]?.via !== 'looks like it' && (
+                            <div className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-(--dim) bg-(--soft)">
+                              Pictures that look like your words
+                            </div>
+                          )}
                           <button
                             data-selected={item.id === selected}
                             aria-pressed={checked.includes(item.id)}
@@ -646,7 +661,7 @@ export default function App() {
                                   </div>
                                 )}
                                 {item.similar > 0 && <div className="truncate text-[11px] text-(--accent)">+{item.similar} near-identical</div>}
-                                {item.via && <div className="truncate text-[11px] text-(--accent)">{item.sense ? 'by meaning' : 'similar word'}: {item.via}</div>}
+                                {item.via && <div className="truncate text-[11px] text-(--accent)">{item.via === 'looks like it' ? 'Looks like your words' : `${item.sense ? 'by meaning' : 'similar word'}: ${item.via}`}</div>}
                                 <div className="truncate text-[11px] text-(--dim) opacity-80">{shortDate(item.modified)} · {folderName(item.path)}</div>
                               </div>
                             </div>

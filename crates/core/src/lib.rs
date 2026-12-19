@@ -293,11 +293,11 @@ impl Index {
         }
     }
 
-    /// Pictures that look like the words, best first. Each carries a score relative to the best.
+    /// Pictures that look like the words, best first. The score is from the model itself (50 is the lowest that is shown),
+    /// not relative to the best one, so a poor match is never shown as 100.
     pub fn pictures(&self, words: &str) -> Result<Vec<Hit>> {
         let Some(clip) = &self.clip else { return Ok(Vec::new()) };
         let found = clip.look_like(&self.db, words)?;
-        let best = found.first().map_or(1.0, |f| f.1.max(0.001));
         let mut out = Vec::new();
         for (id, score) in found {
             let row = self.db.query_row(
@@ -310,13 +310,14 @@ impl Index {
                 id,
                 path,
                 kind,
-                modified,
+                // Stored in nanoseconds, like every other hit.
+                modified: modified / 1_000_000_000,
                 snippet: String::new(),
                 terms: Vec::new(),
                 via: Some("looks like it".to_owned()),
                 sense: true,
                 similar: 0,
-                score: Some((score / best * 100.0).round().clamp(1.0, 100.0) as u8),
+                score: Some((50.0 + (score - clip::MIN_SCORE) / (clip::GOOD_SCORE - clip::MIN_SCORE) * 50.0).round().clamp(50.0, 100.0) as u8),
                 counts: Vec::new(),
                 matched: 1,
                 total: 1,

@@ -67,6 +67,7 @@ async fn search(
     mode: String,
     partial: bool,
     limit: usize,
+    lookalikes: Option<bool>,
     indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Card>> {
     let sort = match sort.as_str() {
@@ -82,13 +83,15 @@ async fn search(
     };
     let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
     let mut index = open_index()?;
-    if index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
+    // Meaning search is parked for a later version; see `indexer::MEANING_ENABLED`.
+    if crate::indexer::MEANING_ENABLED && index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
         index.set_meaning(indexer.meaning());
     }
     let mut hits = index.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
-    // Pictures that look like the words, after the text matches. Only for plain words.
-    let plain = !query.contains(':') && !query.contains('"') && query.trim().chars().count() >= 3;
-    if plain && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
+    // Pictures that look like the words, after the text matches. Only for plain words, never for an
+    // exact phrase, and only when the result bar's switch is on.
+    let plain = !query.contains(':') && !query.contains('"') && !query.contains('-') && query.trim().chars().count() >= 3;
+    if plain && lookalikes.unwrap_or(true) && !matches!(mode, Mode::Phrase) && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
         if let Some(clip) = indexer.clip() {
             index.set_clip(Some(clip));
             let seen: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();

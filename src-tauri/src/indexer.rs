@@ -38,6 +38,10 @@ pub struct Status {
     pub pictures_waiting: usize,
 }
 
+/// Search by meaning ("kettle" finds "teapot") is switched off in this version. The code stays so it can come
+/// back once its results are good enough.
+pub const MEANING_ENABLED: bool = false;
+
 /// Paused by the user, or by the wish to keep reading to when the charger is in.
 fn is_paused() -> bool {
     let setting = |index: &Index, key: &str| index.setting(key).map(|v| v.as_deref() == Some("true"));
@@ -88,7 +92,7 @@ impl Indexer {
             let engine = engine.ok();
             // The meaning model is optional. Without it, search works by spelling alone.
             let meaning_dirs = [ocr::models_dir().ok().map(|d| d.join("meaning")), bundled_meaning];
-            if let Some(model) = meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok()) {
+            if let (true, Some(model)) = (MEANING_ENABLED, meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok())) {
                 let _ = worker.meaning.set(Arc::new(model));
                 worker.status.lock().unwrap().meaning_ready = true;
             }
@@ -151,7 +155,7 @@ impl Indexer {
                     // Hashes for files read before they existed, a few at a time.
                     while index.backfill_hashes(200)? > 0 && !worker.restart.load(Ordering::SeqCst) {}
                     // Meaning vectors for new words. Search works meanwhile and improves as this goes.
-                    if let (Some(meaning), false) = (worker.meaning(), index.setting("meaning")?.as_deref() == Some("off")) {
+                    if let (Some(meaning), true, false) = (worker.meaning(), MEANING_ENABLED, index.setting("meaning")?.as_deref() == Some("off")) {
                         index.set_meaning(Some(meaning));
                         loop {
                             let waiting = index.embed_pending(64)?;
@@ -172,6 +176,11 @@ impl Indexer {
                     if let (Some(clip), false) = (worker.clip.get().cloned(), index.setting("pictures")?.as_deref() == Some("off")) {
                         index.set_clip(Some(clip));
                         loop {
+                            // The switch is read for every batch, so turning it off stops this at once.
+                            if index.setting("pictures")?.as_deref() == Some("off") {
+                                worker.status.lock().unwrap().pictures_waiting = 0;
+                                break;
+                            }
                             let waiting = index.embed_pictures(8)?;
                             worker.status.lock().unwrap().pictures_waiting = waiting;
                             if waiting == 0 || worker.restart.load(Ordering::SeqCst) || is_paused() {

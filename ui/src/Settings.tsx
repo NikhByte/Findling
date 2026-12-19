@@ -101,21 +101,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           )}
         </Section>
 
-        <Section title="Search by meaning">
-          <Toggle
-            label="Also find words that mean the same"
-            hint="Searching for kettle can also find a file that says teapot. A small model runs on this computer; nothing is sent anywhere. Every word you type still has to be found, by spelling or by meaning."
-            on={settings.meaning !== 'off'}
-            onChange={(on) => onSetting('meaning', on ? 'on' : 'off')}
-          />
-          {!overview.status.meaning_ready ? (
-            <p className="text-(--dim)">The meaning model is not installed, so only spelling is used. See the README for how to add it.</p>
-          ) : settings.meaning === 'off' ? null : overview.status.meaning_waiting > 0 ? (
-            <p className="text-(--dim)">Learning your words: {overview.status.meaning_done.toLocaleString()} done, {overview.status.meaning_waiting.toLocaleString()} to go. Search works meanwhile and gets better as this finishes.</p>
-          ) : (
-            <p className="text-(--dim)">Ready: {overview.status.meaning_done.toLocaleString()} words understood.</p>
-          )}
-        </Section>
+        {/* Search by meaning is parked for a later version (see MEANING_ENABLED in the indexer). */}
 
         <Section title="Search pictures by what they show">
           <Toggle
@@ -224,7 +210,6 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           <p>Everything stays on this computer. Findling has no network code: it does not look anything up, send anything, or check for updates. Your files are only ever read, never changed.</p>
           <p className="text-(--dim)">
             Text in pictures and scans: {overview.status.problem?.startsWith('Images are skipped') ? 'model not installed, so pictures are skipped' : 'ready'}.
-            {' '}Search by meaning: {overview.status.meaning_ready ? 'model installed' : 'model not installed, spelling only'}.
           </p>
         </Section>
       </div>

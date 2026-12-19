@@ -17,10 +17,13 @@ use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 const SIDE: usize = 224;
 const MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 const STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
-/// CLIP scores for a good match are low (around 0.25 to 0.35), so these are small numbers.
+/// CLIP scores are small numbers. Measured on 64 real screenshots with this model: a word that no picture
+/// shows (alligator, red car, whiteboard) tops out at 0.21 to 0.23, while a real match (dog) reaches 0.26 to 0.28.
 /// A picture needs at least this much, and must be near the best one for the same words.
-pub const MIN_SCORE: f32 = 0.2;
-pub const NEAR_BEST: f32 = 0.05;
+pub const MIN_SCORE: f32 = 0.26;
+pub const NEAR_BEST: f32 = 0.04;
+/// The score that counts as a very good match, for the label.
+pub const GOOD_SCORE: f32 = 0.33;
 pub const MAX_PICTURES: usize = 12;
 
 fn session(path: &Path) -> Result<Session> {
@@ -171,7 +174,8 @@ impl Clip {
 
     /// Pictures that look like the words, best first, with their scores. The best score is
     /// always included if it clears the floor, and others must be close to it.
-    pub fn look_like(&self, db: &Connection, words: &str) -> Result<Vec<(i64, f32)>> {
+    /// Every stored picture with its score for the words, best first, before any cut-off.
+    pub fn look_like_all(&self, db: &Connection, words: &str) -> Result<Vec<(i64, f32)>> {
         let mut cache = self.cache.lock().map_err(|_| anyhow!("the picture cache lock was poisoned"))?;
         let stored: i64 = db.query_row("SELECT count(*) FROM image_vecs", [], |r| r.get(0))?;
         if stored == 0 {
@@ -207,6 +211,12 @@ impl Clip {
             .map(|(id, v)| (*id, query.iter().zip(v).map(|(x, y)| x * f32::from(*y)).sum::<f32>() / 127.0))
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(scored)
+    }
+
+    /// Pictures that really look like the words: above the floor and near the best one.
+    pub fn look_like(&self, db: &Connection, words: &str) -> Result<Vec<(i64, f32)>> {
+        let mut scored = self.look_like_all(db, words)?;
         let best = scored.first().map_or(0.0, |s| s.1);
         scored.retain(|(_, s)| *s >= MIN_SCORE && *s >= best - NEAR_BEST);
         scored.truncate(MAX_PICTURES);
