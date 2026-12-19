@@ -663,3 +663,33 @@ fn skips_virtual_environments_and_forgets_ones_already_indexed() {
     assert_eq!(names(&index, "kestrel"), ["app.py", "mine.py"]);
     assert!(old.exists());
 }
+
+#[test]
+fn a_renamed_or_deleted_file_follows_on_the_next_scan() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("before.txt"), "tangerine receipt").unwrap();
+    fs::write(docs.join("gone.txt"), "tangerine other").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "tangerine"), ["before.txt", "gone.txt"]);
+
+    fs::rename(docs.join("before.txt"), docs.join("after.txt")).unwrap();
+    fs::remove_file(docs.join("gone.txt")).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "tangerine"), ["after.txt"]);
+}
+
+#[test]
+fn a_scan_can_be_stopped_between_files() {
+    let (_tmp, docs, mut index) = setup();
+    for n in 0..5 {
+        fs::write(docs.join(format!("f{n}.txt")), format!("quince {n}")).unwrap();
+    }
+    // Stopping early (a pause, or the charger being unplugged) must leave a usable index, and a later scan finishes.
+    let mut seen = 0;
+    let _ = index.refresh(None, &mut |_, _, _| {
+        seen += 1;
+        seen < 2
+    });
+    refresh(&mut index);
+    assert_eq!(names(&index, "quince").len(), 5);
+}

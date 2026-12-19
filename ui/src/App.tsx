@@ -696,6 +696,7 @@ export default function App() {
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
                                   <span className={`truncate flex-1 font-medium ${SIZES[density]?.name ?? 'text-sm'}`}><Highlight text={fileName(item.path)} words={item.terms} /></span>
+                                  {item.score !== null && item.score >= 70 && <span className={`shrink-0 rounded-full px-1.5 text-[11px] font-semibold ${item.score >= 90 ? 'bg-(--accent) text-white' : 'border border-(--accent) text-(--accent)'}`}>{item.score >= 90 ? 'Best pick' : 'Strong'}</span>}
                                   {item.score !== null && <span title="Match, compared with the best result" className="shrink-0 rounded-full border border-(--line) bg-(--soft) px-1.5 text-[11px] tabular-nums">{item.score}%</span>}
                                 </div>
                                 <div className={`text-(--dim) ${SIZES[density]?.snippet ?? SIZES.comfortable.snippet}`}><Highlight text={item.snippet} words={item.terms} /></div>
@@ -747,7 +748,9 @@ export default function App() {
 
       <footer className="flex items-center gap-3 px-4 py-1.5 border-t border-(--line) text-[11px] text-(--dim)">
         {status?.paused ? (
-          <span className="text-(--accent)">Reading is paused</span>
+          <span className="text-(--accent)">
+            {status.on_battery ? 'Reading is paused while on battery. Plug in to continue.' : 'Reading is paused'}
+          </span>
         ) : status?.indexing && status.total > 0 ? (
           <>
             <div className="w-28 h-1 rounded bg-(--line) overflow-hidden">
@@ -761,6 +764,16 @@ export default function App() {
             {!!overview?.counts.failed && ` · ${overview.counts.failed} could not be read`}
           </span>
         )}
+        {overview && overview.roots.length > 0 && !status?.paused && (
+          <button
+            className="cursor-pointer hover:text-(--accent)"
+            title="Look for new, changed and removed files in your folders right now"
+            disabled={status?.indexing}
+            onClick={() => run('rescan', { reread: false, clear: false }).then(() => say('Looking for new files…'))}
+          >
+            ⟳ Scan now
+          </button>
+        )}
         {overview && (
           <button className="cursor-pointer hover:text-(--accent)" onClick={() => setting('paused', String(!status?.paused))}>
             {status?.paused ? '▶ Resume' : '❚❚ Pause'}
@@ -772,7 +785,7 @@ export default function App() {
             {undo.length === 1 ? 'Moved to the trash.' : `Moved ${undo.length} files to the trash.`}{' '}
             <button
               className="underline cursor-pointer text-(--accent)"
-              onClick={() => Promise.all(undo.map((path) => invoke('undo_trash', { path }))).then(() => { setUndo(null); say('Put back'); reload(); }).catch(report)}
+              onClick={() => Promise.all(undo.map((path) => invoke('undo_trash', { path }))).then(() => { setUndo(null); say("Put back. It will show in the results in a moment."); reload(); }).catch(report)}
             >
               Undo
             </button>

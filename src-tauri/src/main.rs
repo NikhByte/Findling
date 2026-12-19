@@ -440,12 +440,15 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
 /// Brings a trashed file back to where it was.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[tauri::command]
-async fn undo_trash(path: String) -> Reply<()> {
+async fn undo_trash(path: String, indexer: State<'_, Indexer>) -> Reply<()> {
     use trash::os_limited::{list, restore_all};
     let mut found: Vec<_> = list().map_err(fail)?.into_iter().filter(|i| i.original_path().to_string_lossy() == path).collect();
     found.sort_by_key(|i| i.time_deleted);
-    let newest = found.pop().ok_or("it is no longer in the trash")?;
-    restore_all([newest]).map_err(fail)
+    let newest = found.pop().ok_or("it is no longer in the trash. Look for it in your Trash folder.")?;
+    restore_all([newest]).map_err(|e| format!("Could not put it back: {e}. Look for it in your Trash folder."))?;
+    // The file left the index when it was trashed, so it has to be read again to show up in the results.
+    indexer.rescan();
+    Ok(())
 }
 
 /// macOS gives no way to list or restore the trash from here; the file stays in the Trash.

@@ -26,6 +26,8 @@ pub struct Status {
     pub current: String,
     pub problem: Option<String>,
     pub paused: bool,
+    /// Reading is held back because the laptop is running on its battery.
+    pub on_battery: bool,
     /// Seconds left at the recent pace, once there is a pace to go by.
     pub eta: Option<u64>,
     /// The meaning model is installed and loaded.
@@ -57,6 +59,8 @@ fn is_paused() -> bool {
 pub struct Indexer {
     status: Arc<Mutex<Status>>,
     restart: Arc<AtomicBool>,
+    /// Set while reading should stop: paused, or on battery with that setting on. Checked between files.
+    hold: Arc<AtomicBool>,
     wake: Sender<()>,
     meaning: Arc<OnceLock<Arc<Meaning>>>,
     clip: Arc<OnceLock<Arc<Clip>>>,
@@ -71,12 +75,34 @@ impl Indexer {
         let indexer = Self {
             status: Arc::default(),
             restart: Arc::default(),
+            hold: Arc::default(),
             wake,
             meaning: Arc::default(),
             clip: Arc::default(),
         };
         let worker = indexer.clone();
         let wake_again = indexer.wake.clone();
+        // Looks at the pause switch and the power cable every few seconds, so unplugging stops a scan that
+        // is already running, and plugging in starts reading again without waiting for the next look.
+        {
+            let (watch, wake) = (indexer.clone(), indexer.wake.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let battery = default_db_path()
+                    .and_then(|db| Index::open(&db)?.setting("pause_on_battery"))
+                    .map(|v| v.as_deref() == Some("true"))
+                    .unwrap_or(false)
+                    && crate::platform::on_battery();
+                let now = is_paused();
+                watch.status.lock().unwrap().on_battery = battery;
+                if watch.hold.swap(now, Ordering::SeqCst) != now {
+                    watch.status.lock().unwrap().paused = now;
+                    if !now {
+                        let _ = wake.send(());
+                    }
+                }
+            });
+        }
         std::thread::spawn(move || {
             let mut watcher: Option<RecommendedWatcher> = None;
             // Recognition threads inherit this, so the desktop stays responsive.
@@ -149,7 +175,7 @@ impl Indexer {
                             let each = recent.iter().sum::<f64>() / recent.len() as f64 * (1.0 + rest);
                             (each * total.saturating_sub(done) as f64) as u64
                         });
-                        !worker.restart.load(Ordering::SeqCst)
+                        !worker.restart.load(Ordering::SeqCst) && !worker.hold.load(Ordering::SeqCst)
                     })?;
                     index.set_setting("skipped", &format!("{},{}", report.skipped_code, report.skipped_projects))?;
                     // Hashes for files read before they existed, a few at a time.
@@ -242,6 +268,9 @@ fn watcher_for(wake: &Sender<()>, current: &mut Option<RecommendedWatcher>) -> b
         return current.is_some();
     };
     let last = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(5)));
+    // A rename is two events close together, and a copy is many. The first one wakes the scan at once; the
+    // rest, which would otherwise be dropped, make it look once more when things have settled.
+    let trailing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (wake, seen) = (wake.clone(), last);
     let handler = move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
@@ -252,6 +281,13 @@ fn watcher_for(wake: &Sender<()>, current: &mut Option<RecommendedWatcher>) -> b
         if last.elapsed() > Duration::from_secs(1) {
             *last = Instant::now();
             let _ = wake.send(());
+        } else if !trailing.swap(true, Ordering::SeqCst) {
+            let (wake, trailing) = (wake.clone(), trailing.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                trailing.store(false, Ordering::SeqCst);
+                let _ = wake.send(());
+            });
         }
     };
     let Ok(mut fresh) = notify::recommended_watcher(handler) else { return false };
