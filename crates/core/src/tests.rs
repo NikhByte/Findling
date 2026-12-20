@@ -11,7 +11,7 @@ fn setup() -> (tempfile::TempDir, PathBuf, Index) {
 }
 
 fn refresh(index: &mut Index) -> IndexReport {
-    index.refresh(None, &mut |_, _, _| true).unwrap()
+    index.refresh(None, &mut |_, _, _, _| true).unwrap()
 }
 
 fn names(index: &Index, query: &str) -> Vec<String> {
@@ -597,7 +597,7 @@ fn folders_inside_folders_do_not_stop_the_scan() {
 
     // A later scan must not fail on files it already knows, and must still see new ones.
     fs::write(shots.join("fresh.txt"), "pinecone fresh").unwrap();
-    let second = index.refresh(None, &mut |_, _, _| true).expect("a rescan with nested folders must not fail");
+    let second = index.refresh(None, &mut |_, _, _, _| true).expect("a rescan with nested folders must not fail");
     assert_eq!((second.added, second.unchanged, second.failed), (1, 3, 0));
     assert_eq!(names(&index, "pinecone").len(), 4);
 
@@ -686,7 +686,7 @@ fn a_scan_can_be_stopped_between_files() {
     }
     // Stopping early (a pause, or the charger being unplugged) must leave a usable index, and a later scan finishes.
     let mut seen = 0;
-    let _ = index.refresh(None, &mut |_, _, _| {
+    let _ = index.refresh(None, &mut |_, _, _, _| {
         seen += 1;
         seen < 2
     });
@@ -705,4 +705,56 @@ fn very_large_photos_are_shrunk_for_reading_but_screenshots_are_not() {
     assert_eq!(extract::fit_for_reading(long_capture).height(), 20000);
     let desktop_4k = image::DynamicImage::new_rgb8(3840, 2160);
     assert_eq!(extract::fit_for_reading(desktop_4k).width(), 3840);
+}
+
+#[test]
+fn a_file_that_takes_too_long_is_given_up_on_and_told_to_stop() {
+    let mut late = Vec::new();
+    // Quick work comes back as it is.
+    let quick = run_within(Duration::from_secs(5), &mut late, |_| 7).expect("quick work is not too slow");
+    assert_eq!(quick.unwrap(), 7);
+    assert!(late.is_empty());
+    // Work that panics is a failure, not a hang and not "too slow".
+    let broken = run_within(Duration::from_secs(5), &mut late, |_| -> i32 { panic!("bad file") });
+    assert!(matches!(broken, Some(Err(_))));
+    // Work that never ends on its own is walked away from, after being told to stop.
+    let started = Instant::now();
+    let slow = run_within(Duration::from_millis(200), &mut late, |cancel| {
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert!(slow.is_none(), "work past the limit must be reported as too slow");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(late.len(), 1);
+    // The abandoned thread notices the stop and ends, and the next file can then start.
+    wait_for_late(&mut late, Duration::from_secs(5));
+    assert!(late.is_empty(), "a stopped thread must be gone before the next file is read");
+}
+
+#[test]
+fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start() {
+    let (_tmp, docs, mut index) = setup();
+    let (slow, broken) = (docs.join("slow.txt"), docs.join("broken.txt"));
+    fs::write(&slow, "x").unwrap();
+    fs::write(&broken, "x").unwrap();
+    // Stored with the file's real time and size, as a scan would, so it counts as unchanged.
+    let item = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
+        Pending { path: path.to_str().unwrap().into(), kind: Kind::Text, mtime, size: meta.len() as i64, old: None }
+    };
+    index.store(&item(&slow), &extract::Extracted::default(), FAILED_SLOW, None).unwrap();
+    index.store(&item(&broken), &extract::Extracted::default(), FAILED_READ, None).unwrap();
+    let counts = index.counts().unwrap();
+    assert_eq!((counts.failed, counts.slow), (1, 1));
+    assert_eq!(index.failed_count().unwrap(), 2);
+    assert_eq!(index.slow_count().unwrap(), 1);
+    assert_eq!(index.slow_paths(10).unwrap(), vec![slow.to_str().unwrap().to_owned()]);
+    // Starting again gives the broken file another try, but not the slow one.
+    index.retry_failed().unwrap();
+    let report = refresh(&mut index);
+    assert_eq!(report.slow, 0);
+    assert_eq!(index.slow_count().unwrap(), 1, "a slow file stays skipped until it changes");
+    assert_eq!(index.counts().unwrap().failed, 0, "the broken file was read again, and this time it worked");
 }

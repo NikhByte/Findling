@@ -52,15 +52,17 @@ export interface Folder {
   has_children: boolean;
 }
 
+export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number };
+
 export interface Overview {
   roots: string[];
   folders: Folder[];
   excluded: string[];
-  counts: { all: number; image: number; pdf: number; text: number; failed: number };
+  counts: { all: number; image: number; pdf: number; text: number; failed: number; slow: number };
   suggestions: string[];
   saved: string[];
   settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string };
-  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number };
+  status: Status;
   autostart: boolean;
   index_bytes: number;
   data_dir: string;
@@ -80,6 +82,18 @@ export const shortDate = (seconds: number) =>
 
 export const duration = (seconds: number) =>
   seconds < 90 ? 'under a minute' : seconds < 5400 ? `about ${Math.round(seconds / 60)} min` : `about ${Math.round(seconds / 3600)} h`;
+
+/** Why reading is not moving, in plain words. Empty when it is not paused. */
+export const pausedText = (s: Status) =>
+  s.finishing
+    ? `Pausing once it has finished ${s.current} (${s.secs} s so far)`
+    : s.user_paused
+      ? 'Reading is paused by you. Press Resume to carry on.'
+      : s.on_battery
+        ? 'Reading is paused while on battery. Plug in, or turn off "Pause reading on battery" in Settings.'
+        : 'Reading is paused';
+
+export const slowNote = (n: number) => (n > 0 ? ` · ${n} skipped as too slow` : '');
 
 export const bytes = (n: number) =>
   n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;

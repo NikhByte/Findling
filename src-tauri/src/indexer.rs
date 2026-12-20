@@ -28,6 +28,19 @@ pub struct Status {
     pub paused: bool,
     /// Reading is held back because the laptop is running on its battery.
     pub on_battery: bool,
+    /// The pause switch is on, whatever the battery is doing.
+    pub user_paused: bool,
+    /// What is happening now: "looking" (walking the folders), "reading", "pictures" (learning what pictures show),
+    /// "paused" or "idle".
+    pub state: String,
+    /// Seconds spent on the current file, or on the current step when it is not a file.
+    pub secs: u64,
+    /// Paused, but still finishing the file that was already being read.
+    pub finishing: bool,
+    /// A file that takes longer than this many seconds is skipped.
+    pub limit_secs: u64,
+    /// Files skipped, now and in earlier runs, because reading them took too long.
+    pub slow_skipped: usize,
     /// Seconds left at the recent pace, once there is a pace to go by.
     pub eta: Option<u64>,
     /// The meaning model is installed and loaded.
@@ -58,6 +71,8 @@ pub struct Indexer {
     restart: Arc<AtomicBool>,
     /// Set while reading should stop: paused, or on battery with that setting on. Checked between files.
     hold: Arc<AtomicBool>,
+    /// When the current file or step began; empty when no pass is running.
+    phase: Arc<Mutex<Option<Instant>>>,
     wake: Sender<()>,
     meaning: Arc<OnceLock<Arc<Meaning>>>,
     clip: Arc<OnceLock<Arc<Clip>>>,
@@ -73,6 +88,7 @@ impl Indexer {
             status: Arc::default(),
             restart: Arc::default(),
             hold: Arc::default(),
+            phase: Arc::default(),
             wake,
             meaning: Arc::default(),
             clip: Arc::default(),
@@ -91,7 +107,15 @@ impl Indexer {
                     .unwrap_or(false)
                     && crate::platform::on_battery();
                 let now = is_paused();
-                watch.status.lock().unwrap().on_battery = battery;
+                let user = default_db_path()
+                    .and_then(|db| findling_core::read_setting(&db, "paused"))
+                    .map(|v| v.as_deref() == Some("true"))
+                    .unwrap_or(false);
+                {
+                    let mut status = watch.status.lock().unwrap();
+                    status.on_battery = battery;
+                    status.user_paused = user;
+                }
                 if watch.hold.swap(now, Ordering::SeqCst) != now {
                     watch.status.lock().unwrap().paused = now;
                     if !now {
@@ -112,7 +136,7 @@ impl Indexer {
                 }
             });
             let missing = engine.as_ref().err().map(|e| format!("Images are skipped: {e}"));
-            let engine = engine.ok();
+            let engine = engine.ok().map(Arc::new);
             // The meaning model is optional. Without it, search works by spelling alone.
             let meaning_dirs = [ocr::models_dir().ok().map(|d| d.join("meaning")), bundled_meaning];
             if let (true, Some(model)) = (MEANING_ENABLED, meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok())) {
@@ -134,15 +158,28 @@ impl Indexer {
                         let mut status = worker.status.lock().unwrap();
                         status.indexing = false;
                         status.paused = true;
+                        status.state = "paused".into();
                     }
+                    *worker.phase.lock().unwrap() = None;
                     if matches!(woken.recv_timeout(RESCAN), Err(RecvTimeoutError::Disconnected)) {
                         break;
                     }
                     continue;
                 }
-                worker.status.lock().unwrap().paused = false;
+                {
+                    let mut status = worker.status.lock().unwrap();
+                    status.paused = false;
+                    status.state = "looking".into();
+                }
+                *worker.phase.lock().unwrap() = Some(Instant::now());
                 let result = default_db_path().and_then(|db| {
                     let mut index = Index::open(&db)?;
+                    let slow_before = index.slow_count()?;
+                    {
+                        let mut status = worker.status.lock().unwrap();
+                        status.limit_secs = index.read_limit().as_secs();
+                        status.slow_skipped = slow_before;
+                    }
                     // Gentle leaves half the time free, Fast uses all of it.
                     let rest = match index.setting("speed")?.as_deref() {
                         Some("gentle") => 1.0,
@@ -151,7 +188,7 @@ impl Indexer {
                     };
                     let mut last = Instant::now();
                     let mut recent: VecDeque<f64> = VecDeque::new();
-                    let report = index.refresh(engine.as_ref(), &mut |done, total, path| {
+                    let report = index.refresh(engine.as_ref(), &mut |done, total, path, slow| {
                         let took = last.elapsed();
                         if done > 0 {
                             recent.push_back(took.as_secs_f64());
@@ -166,7 +203,10 @@ impl Indexer {
                         // can take its turn to save instead of waiting behind a long run of files.
                         std::thread::sleep(Duration::from_millis(15));
                         last = Instant::now();
+                        *worker.phase.lock().unwrap() = Some(last);
                         let mut status = worker.status.lock().unwrap();
+                        status.state = "reading".into();
+                        status.slow_skipped = slow_before + slow;
                         status.indexing = true;
                         status.done = done;
                         status.total = total;
@@ -201,7 +241,9 @@ impl Indexer {
                     // Picture vectors, a few at a time, after everything else is done.
                     if let (Some(clip), false) = (worker.clip.get().cloned(), index.setting("pictures")?.as_deref() == Some("off")) {
                         index.set_clip(Some(clip));
+                        worker.status.lock().unwrap().state = "pictures".into();
                         loop {
+                            *worker.phase.lock().unwrap() = Some(Instant::now());
                             // The switch is read for every batch, so turning it off stops this at once.
                             if index.setting("pictures")?.as_deref() == Some("off") {
                                 worker.status.lock().unwrap().pictures_waiting = 0;
@@ -227,7 +269,9 @@ impl Indexer {
                     };
                     status.indexing = worker.restart.load(Ordering::SeqCst);
                     status.eta = None;
+                    status.state = if status.paused { "paused" } else { "idle" }.into();
                 }
+                *worker.phase.lock().unwrap() = None;
                 // Watch the folders so a new file is read within moments, not at the next look.
                 let watching = watcher_for(&wake_again, &mut watcher);
                 let wait = if watching { RESCAN_WATCHED } else { RESCAN };
@@ -257,7 +301,14 @@ impl Indexer {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        let mut status = self.status.lock().unwrap().clone();
+        let started = *self.phase.lock().unwrap();
+        status.secs = started.map_or(0, |t| t.elapsed().as_secs());
+        status.finishing = status.paused && started.is_some();
+        if status.paused && !status.finishing {
+            status.state = "paused".into();
+        }
+        status
     }
 }
 

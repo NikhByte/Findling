@@ -12,8 +12,10 @@ pub mod query;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::types::Value;
@@ -58,6 +60,8 @@ pub struct IndexReport {
     pub unchanged: usize,
     pub removed: usize,
     pub failed: usize,
+    /// Skipped because reading them took longer than the limit.
+    pub slow: usize,
     /// Left out as code or data files, and as software project folders.
     pub skipped_code: usize,
     pub skipped_projects: usize,
@@ -190,6 +194,58 @@ pub struct Index {
     db: Connection,
     meaning: Option<Arc<Meaning>>,
     clip: Option<Arc<Clip>>,
+    /// How long one file may take to read before it is given up on.
+    read_limit: Duration,
+}
+
+/// A file that takes longer than this to read is skipped, so one bad file can never freeze the queue.
+/// `FINDLING_READ_LIMIT_SECS` changes it for trials.
+pub const READ_LIMIT: Duration = Duration::from_secs(60);
+
+/// Marks in the `failed` column: 1 could not be read (tried again at each start), 2 took too long (left alone
+/// until the file changes).
+const FAILED_READ: i64 = 1;
+const FAILED_SLOW: i64 = 2;
+
+/// Runs `work` on its own thread and waits at most `limit` for it. `None` means it was too slow: the work is told
+/// to stop at its next safe point, and its thread is kept in `late` so the next file can wait for it to end.
+fn run_within<T: Send + 'static>(
+    limit: Duration,
+    late: &mut Vec<JoinHandle<()>>,
+    work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+) -> Option<std::thread::Result<T>> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let flag = cancel.clone();
+    let handle = std::thread::Builder::new().spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(flag)));
+        let _ = tx.send(outcome);
+    });
+    let Ok(handle) = handle else {
+        return Some(Err(Box::new("could not start a reading thread")));
+    };
+    match rx.recv_timeout(limit) {
+        Ok(outcome) => {
+            let _ = handle.join();
+            Some(outcome)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            late.push(handle);
+            None
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(Box::new("the reading thread stopped"))),
+    }
+}
+
+/// Gives threads left over from skipped files a little time to finish, so two files are not read at once.
+fn wait_for_late(late: &mut Vec<JoinHandle<()>>, up_to: Duration) {
+    let end = Instant::now() + up_to;
+    late.retain(|h| !h.is_finished());
+    while !late.is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+        late.retain(|h| !h.is_finished());
+    }
 }
 
 pub fn data_dir() -> Result<PathBuf> {
@@ -248,7 +304,11 @@ impl Index {
              CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS image_vecs (id INTEGER PRIMARY KEY, vec BLOB NOT NULL);",
         )?;
-        let mut index = Self { db, meaning: None, clip: None };
+        let read_limit = std::env::var("FINDLING_READ_LIMIT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(READ_LIMIT, Duration::from_secs);
+        let mut index = Self { db, meaning: None, clip: None, read_limit };
         // An index made before content hashes existed gets the column.
         let has_hash = index
             .db
@@ -280,6 +340,16 @@ impl Index {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// How long one file may take before it is skipped.
+    pub fn read_limit(&self) -> Duration {
+        self.read_limit
+    }
+
+    /// Changes how long one file may take before it is skipped.
+    pub fn set_read_limit(&mut self, limit: Duration) {
+        self.read_limit = limit;
     }
 
     /// Lets searches also match words by meaning. Without it, only spelling is used.
@@ -438,7 +508,7 @@ impl Index {
 
     /// Lets files that could not be read be tried once more, since a failure can be passing.
     pub fn retry_failed(&self) -> Result<()> {
-        self.db.execute("UPDATE files SET mtime = -1 WHERE failed = 1", [])?;
+        self.db.execute("UPDATE files SET mtime = -1 WHERE failed = ?1", [FAILED_READ])?;
         Ok(())
     }
 
@@ -446,22 +516,38 @@ impl Index {
     pub fn failed_paths(&self, limit: usize) -> Result<Vec<String>> {
         Ok(self
             .db
-            .prepare("SELECT path FROM files WHERE failed = 1 ORDER BY path LIMIT ?1")?
+            .prepare("SELECT path FROM files WHERE failed > 0 ORDER BY path LIMIT ?1")?
             .query_map([limit as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn failed_count(&self) -> Result<usize> {
-        let sql = "SELECT count(*) FROM files WHERE failed = 1";
+        let sql = "SELECT count(*) FROM files WHERE failed > 0";
         Ok(self.db.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
     }
 
+    /// Files skipped because reading them took too long.
+    pub fn slow_count(&self) -> Result<usize> {
+        let sql = "SELECT count(*) FROM files WHERE failed = ?1";
+        Ok(self.db.query_row(sql, [FAILED_SLOW], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// Paths of files skipped because reading them took too long.
+    pub fn slow_paths(&self, limit: usize) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare("SELECT path FROM files WHERE failed = ?1 ORDER BY path LIMIT ?2")?
+            .query_map(params![FAILED_SLOW, limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Brings the index up to date with every root. Never touches the files themselves.
-    /// `progress` gets (done, total, current path) and returns false to stop.
+    /// `progress` gets (done, total, current path, files skipped as too slow so far) before each file, and returns
+    /// false to stop.
     pub fn refresh(
         &mut self,
-        ocr: Option<&Ocr>,
-        progress: &mut dyn FnMut(usize, usize, &str) -> bool,
+        ocr: Option<&Arc<Ocr>>,
+        progress: &mut dyn FnMut(usize, usize, &str, usize) -> bool,
     ) -> Result<IndexReport> {
         let mut report = IndexReport::default();
         let roots = self.roots()?;
@@ -561,22 +647,31 @@ impl Index {
         pending.sort_by_key(|p| (p.kind == Kind::Image, p.kind == Kind::Pdf, -p.mtime));
         pending.dedup_by(|a, b| a.path == b.path);
         let total = pending.len();
+        let mut late: Vec<JoinHandle<()>> = Vec::new();
         for (done, item) in pending.into_iter().enumerate() {
-            if !progress(done, total, &item.path) {
+            if !progress(done, total, &item.path, report.slow) {
                 break;
             }
             // A broken file must not stop the rest.
             // The same picture under another name, or moved, is not read again.
             let hash = hash_of(Path::new(&item.path), item.kind, item.size);
             let (data, failed) = match hash.as_deref().and_then(|h| self.reusable(h, &item.path)) {
-                Some(data) => (data, false),
+                Some(data) => (data, 0),
                 None => {
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        extract::extract(Path::new(&item.path), item.kind, ocr)
-                    }));
+                    // Reading happens on its own thread, so a file that never ends can be walked away from.
+                    wait_for_late(&mut late, Duration::from_secs(30));
+                    let (path, kind, engine) = (item.path.clone(), item.kind, ocr.cloned());
+                    let outcome = run_within(self.read_limit, &mut late, move |cancel| {
+                        ocr::set_cancel(Some(cancel));
+                        extract::extract(Path::new(&path), kind, engine.as_deref())
+                    });
                     match outcome {
-                        Ok(Ok(data)) => (data, false),
-                        _ => (extract::Extracted::default(), true),
+                        Some(Ok(Ok(data))) => (data, 0),
+                        None => {
+                            report.slow += 1;
+                            (extract::Extracted::default(), FAILED_SLOW)
+                        }
+                        _ => (extract::Extracted::default(), FAILED_READ),
                     }
                 }
             };
@@ -586,15 +681,16 @@ impl Index {
                 continue;
             }
             match (failed, item.old) {
-                (true, _) => report.failed += 1,
-                (false, Some(_)) => report.updated += 1,
-                (false, None) => report.added += 1,
+                (FAILED_SLOW, _) => {}
+                (FAILED_READ, _) => report.failed += 1,
+                (_, Some(_)) => report.updated += 1,
+                (_, None) => report.added += 1,
             }
         }
         Ok(report)
     }
 
-    fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: bool, hash: Option<&str>) -> Result<()> {
+    fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: i64, hash: Option<&str>) -> Result<()> {
         let pages = serde_json::to_string(&data.pages)?;
         let tx = self.db.transaction()?;
         if let Some(id) = item.old {

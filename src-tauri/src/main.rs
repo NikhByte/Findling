@@ -602,16 +602,16 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
     let setting = |key: &str| index.setting(key).ok().flatten().unwrap_or_else(|| "default".into());
     let (vectors, waiting) = index.meaning_progress().map_err(fail)?;
     Ok(format!(
-        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}\n\
+        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}, skipped as too slow {}\n\
          Index size: {} bytes\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
          Text in pictures: {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
         app.package_info().version,
         system,
         std::env::consts::ARCH,
         index.roots().map_err(fail)?.len(),
-        counts.all, counts.image, counts.pdf, counts.text, counts.failed,
+        counts.all, counts.image, counts.pdf, counts.text, counts.failed, counts.slow,
         std::fs::metadata(&db).map_or(0, |m| m.len()),
-        if status.paused { "paused" } else if status.indexing { "in progress" } else { "idle" },
+        if status.paused && status.user_paused { "paused by the user" } else if status.paused { "paused on battery" } else if status.indexing { "in progress" } else { "idle" },
         setting("speed"),
         setting("pause_on_battery"),
         setting("include_code"),

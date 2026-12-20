@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useState, type ReactNode } from 'react';
-import { bytes, tilde, type Overview } from './api';
+import { bytes, slowNote, tilde, type Overview } from './api';
 
 interface Props {
   overview: Overview;
@@ -168,6 +168,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           <p>
             {overview.counts.all} files · {bytes(overview.index_bytes)} in <span className="selectable">{tilde(overview.data_dir)}</span>
             {overview.counts.failed > 0 && ` · ${overview.counts.failed} could not be read`}
+            {slowNote(overview.counts.slow)}
           </p>
           <div className="flex flex-wrap gap-2">
             <button className="button" onClick={() => onRescan(false, false)}>Look for changes now</button>
@@ -193,9 +194,9 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
             <button className="button" onClick={() => invoke<string>('diagnostics').then((t) => navigator.clipboard.writeText(t)).then(() => setDiagnosed(true)).catch(() => {})}>
               {diagnosed ? 'Copied' : 'Copy diagnostics'}
             </button>
-            {overview.counts.failed > 0 && (
+            {overview.counts.failed + overview.counts.slow > 0 && (
               <button className="button" onClick={() => (unreadable ? setUnreadable(null) : invoke<string[]>('unreadable').then(setUnreadable).catch(() => {}))}>
-                {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed} unreadable files`}
+                {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed + overview.counts.slow} unreadable files`}
               </button>
             )}
           </div>

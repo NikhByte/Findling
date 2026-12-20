@@ -2,7 +2,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { dragFile, dragFiles, duration, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
+import { dragFile, dragFiles, duration, pausedText, slowNote, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
 import { FilterBar } from './FilterBar';
 import { Grid } from './Grid';
 import { MatchCrop } from './MatchCrop';
@@ -752,20 +752,29 @@ export default function App() {
 
       <footer className="flex items-center gap-3 px-4 py-1.5 border-t border-(--line) text-[11px] text-(--dim)">
         {status?.paused ? (
-          <span className="text-(--accent)">
-            {status.on_battery ? 'Reading is paused while on battery. Plug in to continue.' : 'Reading is paused'}
-          </span>
+          <span className="text-(--accent) truncate">{pausedText(status)}</span>
+        ) : status?.state === 'looking' && status.secs >= 3 ? (
+          <span>Looking through your folders for new and changed files… {status.secs} s</span>
+        ) : status?.state === 'pictures' && status.pictures_waiting > 0 ? (
+          <span>Learning what {status.pictures_waiting} {status.pictures_waiting === 1 ? 'picture shows' : 'pictures show'}…</span>
         ) : status?.indexing && status.total > 0 ? (
           <>
             <div className="w-28 h-1 rounded bg-(--line) overflow-hidden">
               <div className="h-full bg-(--accent)" style={{ width: `${(status.done / status.total) * 100}%` }} />
             </div>
             <span className="truncate">Reading {status.done + 1} of {status.total}: {status.current}{status.eta !== null && ` · ${duration(status.eta)} left`}</span>
+            {status.secs >= 10 && (
+              <span className="text-(--accent) whitespace-nowrap" title="A file that takes longer than this is skipped, so one bad file cannot block the rest.">
+                this file: {status.secs} s (skipped after {status.limit_secs} s)
+              </span>
+            )}
+            {status.slow_skipped > 0 && <span className="whitespace-nowrap">{status.slow_skipped} skipped as too slow</span>}
           </>
         ) : (
           <span>
             {files} {files === 1 ? 'file' : 'files'} indexed
             {!!overview?.counts.failed && ` · ${overview.counts.failed} could not be read`}
+            {slowNote(overview?.counts.slow ?? 0)}
           </span>
         )}
         {overview && overview.roots.length > 0 && !status?.paused && (
@@ -778,7 +787,7 @@ export default function App() {
             ⟳ Scan now
           </button>
         )}
-        {overview && (
+        {overview && (!status?.paused || status.user_paused) && (
           <button className="cursor-pointer hover:text-(--accent)" onClick={() => setting('paused', String(!status?.paused))}>
             {status?.paused ? '▶ Resume' : '❚❚ Pause'}
           </button>

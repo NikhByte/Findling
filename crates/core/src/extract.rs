@@ -190,6 +190,9 @@ fn extract_pdf(path: &Path, ocr: Option<&Ocr>) -> Result<Extracted> {
     let mut pages = parse_bbox(&String::from_utf8_lossy(&output.stdout));
     let mut thumb = None;
     for (i, lines) in pages.iter_mut().enumerate() {
+        if crate::ocr::cancelled() {
+            bail!("reading took too long");
+        }
         let scanned = lines.iter().map(|l| l.text.len()).sum::<usize>() < SCAN_THRESHOLD;
         if i == 0 {
             thumb = Some(thumbnail(&DynamicImage::ImageRgb8(render_page(path, 1, 40)?.to_rgb8()))?);
