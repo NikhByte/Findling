@@ -544,6 +544,29 @@ async fn add_paths(paths: Vec<PathBuf>, indexer: State<'_, Indexer>) -> Reply<()
     add(paths, &indexer)
 }
 
+/// How many items pasted from the clipboard were new to the index, and how many were already covered.
+#[derive(Serialize)]
+struct Pasted {
+    added: usize,
+    known: usize,
+}
+
+/// Ctrl+V of files or folders copied in a file manager: adds them to the index. Does nothing, and says so with
+/// zeros, when the clipboard holds something else.
+#[tauri::command]
+async fn paste_files(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Reply<Pasted> {
+    let found: Vec<PathBuf> = platform::clipboard_files(&app).into_iter().filter(|p| p.exists()).collect();
+    let roots = open_index()?.roots().map_err(fail)?;
+    // A file inside a folder that is already indexed needs nothing.
+    let (known, fresh): (Vec<PathBuf>, Vec<PathBuf>) =
+        found.into_iter().partition(|p| roots.iter().any(|r| p.starts_with(r)));
+    let added = fresh.len();
+    if added > 0 {
+        add(fresh, &indexer)?;
+    }
+    Ok(Pasted { added, known: known.len() })
+}
+
 #[tauri::command]
 async fn pick(app: tauri::AppHandle, folders: bool, indexer: State<'_, Indexer>) -> Reply<()> {
     let dialog = app.dialog().file();
@@ -780,7 +803,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, shrink_index, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())

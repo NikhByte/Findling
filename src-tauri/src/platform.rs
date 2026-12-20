@@ -177,6 +177,33 @@ pub fn copy_files(app: &tauri::AppHandle, paths: Vec<PathBuf>) -> Reply<usize> {
     }
 }
 
+/// Files and folders on the clipboard, as a file manager puts them there when something is copied. Empty when the
+/// clipboard holds something else, such as text.
+pub fn clipboard_files(app: &tauri::AppHandle) -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = app.run_on_main_thread(move || {
+            let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+            let uris: Vec<String> = clipboard.wait_for_uris().into_iter().map(|u| u.to_string()).collect();
+            let _ = tx.send(uris);
+        });
+        if asked.is_err() {
+            return Vec::new();
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|uri| gtk::gio::prelude::FileExt::path(&gtk::gio::File::for_uri(uri)))
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        Vec::new()
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn urlencoding(part: &str) -> String {
     part.bytes()

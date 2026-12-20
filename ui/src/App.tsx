@@ -387,6 +387,19 @@ export default function App() {
       else if (query) setQuery('');
       else if (scope.kind || scope.folder) setScope({ kind: null, folder: null });
       else invoke('close_window').catch(report);
+    } else if (e.key.toLowerCase() === 'v' && e.ctrlKey && !e.shiftKey && !e.altKey) {
+      // Files copied in a file manager are added to the index. Anything else (text) pastes as usual, so the
+      // paste is left alone and only undone if the clipboard turned out to hold files.
+      const before = box ? query : null;
+      invoke<{ added: number; known: number }>('paste_files')
+        .then(({ added, known }) => {
+          if (added + known === 0) return;
+          if (before !== null) setQuery(before);
+          say(added > 0
+            ? `Added ${added} ${added === 1 ? 'item' : 'items'} to the index${known ? `, ${known} already there` : ''}. Reading starts in a moment.`
+            : known === 1 ? 'That one is already in the index.' : `Those ${known} are already in the index.`);
+        })
+        .catch(report);
     } else if (e.key.toLowerCase() === 'c' && e.ctrlKey && !window.getSelection()?.toString() && !searchSelection) {
       // Otherwise the browser's own copy of nothing replaces ours.
       e.preventDefault();
