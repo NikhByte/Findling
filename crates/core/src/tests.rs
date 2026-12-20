@@ -693,3 +693,16 @@ fn a_scan_can_be_stopped_between_files() {
     refresh(&mut index);
     assert_eq!(names(&index, "quince").len(), 5);
 }
+
+#[test]
+fn very_large_photos_are_shrunk_for_reading_but_screenshots_are_not() {
+    let photo = image::DynamicImage::new_rgb8(6000, 8000);
+    let small = extract::fit_for_reading(photo);
+    assert_eq!((small.width(), small.height()), (2400, 3200));
+    let phone_screenshot = image::DynamicImage::new_rgb8(1080, 2400);
+    assert_eq!(extract::fit_for_reading(phone_screenshot).width(), 1080);
+    let long_capture = image::DynamicImage::new_rgb8(1080, 20000);
+    assert_eq!(extract::fit_for_reading(long_capture).height(), 20000);
+    let desktop_4k = image::DynamicImage::new_rgb8(3840, 2160);
+    assert_eq!(extract::fit_for_reading(desktop_4k).width(), 3840);
+}

@@ -111,7 +111,9 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
             ..Extracted::default()
         }),
         Kind::Image => {
-            let image = open_image(path)?;
+            // A camera photo can be 100 megapixels, and reading that whole takes minutes. Text in a photo is
+            // still readable at a smaller size, and screenshots are never shrunk.
+            let image = fit_for_reading(open_image(path)?);
             let lines = ocr.context("text recognition is not available")?.read(image.to_rgb8())?;
             let mut body = join(std::slice::from_ref(&lines));
             for code in qr_codes(&image) {
@@ -131,6 +133,21 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
 /// Decodes by content, so a wrongly named file still opens. Limits guard against huge images.
 fn open_image(path: &Path) -> Result<DynamicImage> {
     Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+}
+
+/// The shorter side is never more than this when a picture is read for text.
+const READ_SHORT_SIDE: u32 = 2400;
+
+/// Shrinks very large pictures (camera photos) before text recognition. Pictures whose shorter side is
+/// 2400 pixels or less, which covers screenshots and scans, are returned as they are.
+pub fn fit_for_reading(image: DynamicImage) -> DynamicImage {
+    let short = image.width().min(image.height());
+    if short <= READ_SHORT_SIDE {
+        return image;
+    }
+    let scale = READ_SHORT_SIDE as f64 / short as f64;
+    let (w, h) = (((image.width() as f64 * scale) as u32).max(1), ((image.height() as f64 * scale) as u32).max(1));
+    image.thumbnail(w, h)
 }
 
 /// Whatever QR codes the picture holds, as text.

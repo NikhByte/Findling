@@ -159,6 +159,7 @@ impl Clip {
                 .and_then(|r| r.with_guessed_format())
                 .ok()
                 .and_then(|r| r.decode().ok())
+                .map(crate::extract::fit_for_reading)
                 .and_then(|image| self.embed_image(&image).ok())
                 .map(|v| crate::meaning::quantise(&v))
                 .unwrap_or_default();
