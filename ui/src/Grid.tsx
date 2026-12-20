@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { dragFile, fileName, shortDate, type Card } from './api';
+import { fileName, shortDate, type Card } from './api';
 import { Highlight } from './Highlight';
 import { MatchCrop } from './MatchCrop';
 
@@ -47,25 +47,34 @@ function Picture({ card }: { card: Card }) {
 interface Props {
   cards: Card[];
   selected: number | null;
-  onSelect: (id: number) => void;
+  /** Results picked together with Ctrl or Shift. */
+  checked: number[];
+  /** A click on a tile; the event says whether Ctrl or Shift was held. */
+  onPick: (e: React.MouseEvent, id: number) => void;
+  /** Dragging a tile drags every picked file when it is one of them. */
+  onDragCard: (e: React.DragEvent, card: Card) => void;
   onView: (id: number) => void;
   /** Smallest tile width in pixels. */
   size: number;
 }
 
-export function Grid({ cards, selected, onSelect, onView, size }: Props) {
+export function Grid({ cards, selected, checked, onPick, onDragCard, onView, size }: Props) {
   return (
     <div className="grid gap-3 p-3" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${size}px, 1fr))` }}>
       {cards.map((card) => (
         <button
           key={card.id}
           data-selected={card.id === selected}
+          aria-pressed={checked.includes(card.id)}
           draggable
-          onDragStart={(e) => dragFile(e, card.path)}
-          onClick={() => onSelect(card.id)}
+          onDragStart={(e) => onDragCard(e, card)}
+          onClick={(e) => onPick(e, card.id)}
           onDoubleClick={() => onView(card.id)}
-          className={`text-left rounded-lg overflow-hidden border-2 bg-(--panel) cursor-pointer ${card.id === selected ? 'border-(--accent)' : 'border-(--line)'}`}
+          className={`relative text-left rounded-lg overflow-hidden border-2 cursor-pointer ${checked.includes(card.id) ? 'border-(--accent) bg-(--accent)/15' : card.id === selected ? 'border-(--accent) bg-(--panel)' : 'border-(--line) bg-(--panel)'}`}
         >
+          {checked.includes(card.id) && (
+            <span className="absolute top-1.5 right-1.5 z-10 grid place-items-center w-5 h-5 rounded-full bg-(--accent) text-white text-xs">✓</span>
+          )}
           <Picture card={card} />
           <MatchCrop card={card} className="mx-1.5 mt-1.5 max-h-16" />
           <div className="px-2 py-1.5">

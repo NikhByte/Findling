@@ -270,6 +270,32 @@ export default function App() {
     }
     input.current?.focus();
   };
+  // The bar shown above the results while several are picked; it is the same in the list and in the grid.
+  const selectionBar = checked.length > 0 && (
+    <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-white text-xs">
+      <span className="font-medium">{checked.length} selected of {cards.length}</span>
+      {bulkTrash ? (
+        <>
+          <span>Move {checked.length} files to the trash?</span>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={trashChecked}>Move</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(false)}>Cancel</button>
+        </>
+      ) : (
+        <>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" title="Copy the files; paste them in a folder" onClick={copyFilesChecked}>Copy files</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyChecked}>Copy paths</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyNames}>Copy names</button>
+          {checked.length < cards.length && <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setChecked(cards.map((c) => c.id))}>Select all {cards.length}</button>}
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={openChecked}>Open</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(true)}>Trash</button>
+          <button className="ml-auto rounded px-2 py-0.5 cursor-pointer underline" onClick={() => setChecked([])}>Clear</button>
+        </>
+      )}
+    </div>
+  );
+  // Dragging one of several picked files takes them all; any other tile drags only itself.
+  const dragCard = (e: React.DragEvent, card: Card) =>
+    checked.length > 1 && checked.includes(card.id) ? dragFiles(e, cards.filter((c) => checked.includes(c.id)).map((c) => c.path)) : dragFile(e, card.path);
   const removeRoot = (path: string) => {
     setScope({ kind: scope.kind, folder: null });
     run('remove_root', { path });
@@ -647,7 +673,8 @@ export default function App() {
             <main className="flex-1 flex min-h-0">
               {grid && !viewing ? (
                 <div className="flex-1 overflow-auto flex flex-col">
-                  {cards.length === 0 ? nothing : <Grid size={tile} cards={cards} selected={selected} onSelect={(id) => { setSelected(id); input.current?.focus(); }} onView={(id) => { setSelected(id); setViewing(true); }} />}
+                  {selectionBar && <div className="sticky top-0 z-10">{selectionBar}</div>}
+                  {cards.length === 0 ? nothing : <Grid size={tile} cards={cards} selected={selected} checked={checked} onPick={click} onDragCard={dragCard} onView={(id) => { setSelected(id); setViewing(true); }} />}
                   {more}
                 </div>
               ) : (
@@ -655,28 +682,7 @@ export default function App() {
                   {!grid && (
                     <>
                     <ul className="shrink-0 overflow-auto flex flex-col" style={{ width: listWidth }}>
-                      {checked.length > 0 && (
-                        <li className="sticky top-0 z-10 flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-white text-xs">
-                          <span className="font-medium">{checked.length} selected of {cards.length}</span>
-                          {bulkTrash ? (
-                            <>
-                              <span>Move {checked.length} files to the trash?</span>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={trashChecked}>Move</button>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(false)}>Cancel</button>
-                            </>
-                          ) : (
-                            <>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" title="Copy the files; paste them in a folder" onClick={copyFilesChecked}>Copy files</button>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyChecked}>Copy paths</button>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyNames}>Copy names</button>
-                              {checked.length < cards.length && <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setChecked(cards.map((c) => c.id))}>Select all {cards.length}</button>}
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={openChecked}>Open</button>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(true)}>Trash</button>
-                              <button className="ml-auto rounded px-2 py-0.5 cursor-pointer underline" onClick={() => setChecked([])}>Clear</button>
-                            </>
-                          )}
-                        </li>
-                      )}
+                      {selectionBar && <li className="sticky top-0 z-10">{selectionBar}</li>}
                       {cards.map((item, at) => (
                         <li key={item.id} className="border-b border-(--line)/60">
                           {item.via === 'looks like it' && cards[at - 1]?.via !== 'looks like it' && (
@@ -688,7 +694,7 @@ export default function App() {
                             data-selected={item.id === selected}
                             aria-pressed={checked.includes(item.id)}
                             draggable
-                            onDragStart={(e) => (checked.length > 1 && checked.includes(item.id) ? dragFiles(e, cards.filter((c) => checked.includes(c.id)).map((c) => c.path)) : dragFile(e, item.path))}
+                            onDragStart={(e) => dragCard(e, item)}
                             onClick={(e) => click(e, item.id)}
                             onDoubleClick={() => open(item.id, false)}
                             className={`w-full flex flex-col gap-2 text-left px-3 ${SIZES[density]?.pad ?? SIZES.comfortable.pad} border-l-3 cursor-pointer ${checked.includes(item.id) ? 'border-(--accent) bg-(--accent)/15' : item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
