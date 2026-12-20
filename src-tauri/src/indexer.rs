@@ -41,6 +41,8 @@ pub struct Status {
     pub limit_secs: u64,
     /// Files skipped, now and in earlier runs, because reading them took too long.
     pub slow_skipped: usize,
+    /// The index is being made smaller, so reading is on hold until that is done.
+    pub shrinking: bool,
     /// Seconds left at the recent pace, once there is a pace to go by.
     pub eta: Option<u64>,
     /// The meaning model is installed and loaded.
@@ -57,8 +59,14 @@ pub struct Status {
 /// back once its results are good enough.
 pub const MEANING_ENABLED: bool = false;
 
-/// Paused by the user, or by the wish to keep reading to when the charger is in.
+/// Set while the index is being made smaller: nothing else may write to it.
+static MAINTENANCE: AtomicBool = AtomicBool::new(false);
+
+/// Paused by the user, by the wish to keep reading to when the charger is in, or for work on the index itself.
 fn is_paused() -> bool {
+    if MAINTENANCE.load(Ordering::SeqCst) {
+        return true;
+    }
     let on = |db: &std::path::Path, key: &str| findling_core::read_setting(db, key).map(|v| v.as_deref() == Some("true"));
     default_db_path()
         .and_then(|db| Ok(on(&db, "paused")? || (on(&db, "pause_on_battery")? && crate::platform::on_battery())))
@@ -284,6 +292,29 @@ impl Indexer {
         indexer
     }
 
+    /// Holds reading, waits for the file in hand to finish, runs `work`, then lets reading carry on.
+    /// Only one such job can run at a time.
+    pub fn while_idle<T>(&self, work: impl FnOnce() -> T) -> Result<T, String> {
+        if MAINTENANCE.swap(true, Ordering::SeqCst) {
+            return Err("The index is already being shrunk.".into());
+        }
+        self.hold.store(true, Ordering::SeqCst);
+        self.status.lock().unwrap().paused = true;
+        // A file being read can take up to its time limit, and a skipped one a little longer to stop.
+        let give_up = Instant::now() + Duration::from_secs(150);
+        let mut quiet = 0;
+        while quiet < 3 && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(200));
+            quiet = if self.phase.lock().unwrap().is_none() { quiet + 1 } else { 0 };
+        }
+        let busy = self.phase.lock().unwrap().is_some();
+        let result = if busy { Err("Reading is still busy with a file. Try again in a minute.".to_owned()) } else { Ok(work()) };
+        MAINTENANCE.store(false, Ordering::SeqCst);
+        self.hold.store(is_paused(), Ordering::SeqCst);
+        let _ = self.wake.send(());
+        result
+    }
+
     /// Call after the list of folders changes.
     pub fn rescan(&self) {
         self.restart.store(true, Ordering::SeqCst);
@@ -306,6 +337,7 @@ impl Indexer {
         let started = *self.phase.lock().unwrap();
         status.secs = started.map_or(0, |t| t.elapsed().as_secs());
         status.finishing = status.paused && started.is_some();
+        status.shrinking = MAINTENANCE.load(Ordering::SeqCst);
         if status.paused && !status.finishing {
             status.state = "paused".into();
         }

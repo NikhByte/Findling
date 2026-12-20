@@ -752,6 +752,36 @@ fn camera_photos_are_left_unread_unless_asked_for() {
 }
 
 #[test]
+fn shrinking_the_index_keeps_every_file_searchable() {
+    let (_tmp, docs, mut index) = setup();
+    for n in 0..40 {
+        fs::write(docs.join(format!("note{n}.txt")), format!("rhubarb crumble number {n} ").repeat(200)).unwrap();
+    }
+    refresh(&mut index);
+    // Words with a meaning vector, which nothing uses while meaning search is off.
+    index.db.execute("INSERT INTO word_vecs (word, vec) VALUES ('rhubarb', x'00000000')", []).unwrap();
+    // Re-reading and removing leave pieces and free pages behind.
+    index.reread_all().unwrap();
+    refresh(&mut index);
+    for n in 0..30 {
+        fs::remove_file(docs.join(format!("note{n}.txt"))).unwrap();
+    }
+    refresh(&mut index);
+    let (before, _) = index.sizes().unwrap();
+    // Without room on the disk it refuses, and changes nothing.
+    assert!(index.shrink(true, Some(0)).unwrap_err().to_string().contains("free disk space"));
+    assert_eq!(index.db.query_row("SELECT count(*) FROM word_vecs", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    let report = index.shrink(true, None).unwrap();
+    assert_eq!(report.before, before);
+    assert!(report.after < report.before, "removed files and old pieces must give space back: {report:?}");
+    assert_eq!(report.meaning_removed, 1);
+    assert_eq!(names(&index, "rhubarb").len(), 10, "what is still there is still found");
+    assert_eq!(index.db.query_row("SELECT count(*) FROM word_vecs", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    // Shrinking twice in a row is harmless.
+    assert!(index.shrink(false, None).is_ok());
+}
+
+#[test]
 fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start() {
     let (_tmp, docs, mut index) = setup();
     let (slow, broken) = (docs.join("slow.txt"), docs.join("broken.txt"));

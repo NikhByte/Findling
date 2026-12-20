@@ -256,6 +256,8 @@ struct Overview {
     status: Status,
     autostart: bool,
     index_bytes: u64,
+    /// Space inside the index file that is free and could be given back.
+    index_free_bytes: u64,
     data_dir: String,
     /// Where this app is, for setting up a keyboard shortcut.
     program: String,
@@ -311,6 +313,7 @@ async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         autostart: platform::autostart_enabled(),
         index_bytes: std::fs::metadata(&db).map_or(0, |m| m.len()),
+        index_free_bytes: index.sizes().map_or(0, |s| s.1),
         data_dir: db.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
     })
 }
@@ -629,6 +632,23 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
     ))
 }
 
+/// Makes the index file smaller. Reading waits meanwhile and carries on by itself.
+#[tauri::command]
+async fn shrink_index(indexer: State<'_, Indexer>) -> Reply<findling_core::ShrinkReport> {
+    let indexer = indexer.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = default_db_path().map_err(fail)?;
+        indexer
+            .while_idle(|| {
+                let mut index = Index::open(&db).map_err(fail)?;
+                index.shrink(!indexer::MEANING_ENABLED, platform::free_space(&db)).map_err(fail)
+            })
+            .and_then(|done| done)
+    })
+    .await
+    .map_err(fail)?
+}
+
 /// Words that start with what was typed, for the search box.
 #[tauri::command]
 async fn suggest(prefix: String) -> Reply<Vec<String>> {
@@ -760,7 +780,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, shrink_index, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())

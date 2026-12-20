@@ -52,7 +52,7 @@ export interface Folder {
   has_children: boolean;
 }
 
-export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number };
+export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number; shrinking: boolean };
 
 export interface Overview {
   roots: string[];
@@ -65,6 +65,7 @@ export interface Overview {
   status: Status;
   autostart: boolean;
   index_bytes: number;
+  index_free_bytes: number;
   data_dir: string;
   program: string;
   skipped_code: number;
@@ -86,7 +87,9 @@ export const duration = (seconds: number) =>
 
 /** Why reading is not moving, in plain words. Empty when it is not paused. */
 export const pausedText = (s: Status) =>
-  s.finishing
+  s.shrinking
+    ? 'Making the index smaller. This can take several minutes; reading carries on by itself afterwards.'
+    : s.finishing
     ? `Pausing once it has finished ${s.current} (${s.secs} s so far)`
     : s.user_paused
       ? 'Reading is paused by you. Press Resume to carry on.'

@@ -53,6 +53,15 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// What `Index::shrink` did, in bytes of the index file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShrinkReport {
+    pub before: u64,
+    pub after: u64,
+    /// Word meanings that were forgotten.
+    pub meaning_removed: usize,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
     pub added: usize,
@@ -526,6 +535,41 @@ impl Index {
     pub fn failed_count(&self) -> Result<usize> {
         let sql = "SELECT count(*) FROM files WHERE failed > 0";
         Ok(self.db.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// Bytes the index file takes, and bytes inside it that are free and could be given back.
+    pub fn sizes(&self) -> Result<(u64, u64)> {
+        let pragma = |name: &str| -> Result<u64> { Ok(self.db.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))? as u64) };
+        let page = pragma("page_size")?;
+        Ok((pragma("page_count")? * page, pragma("freelist_count")? * page))
+    }
+
+    /// Makes the index file smaller: optionally forgets word meanings nobody uses, joins the search index's many
+    /// pieces into one, and gives the free space back to the disk. Nothing in the files themselves is touched, and
+    /// every file stays searchable. Nothing else may write to the index meanwhile.
+    ///
+    /// `free_bytes` is the room left on the disk, if known: the work needs about as much as the index takes.
+    pub fn shrink(&mut self, drop_meaning: bool, free_bytes: Option<u64>) -> Result<ShrinkReport> {
+        let (before, _) = self.sizes()?;
+        let check: String = self.db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if check != "ok" {
+            bail!("The index did not pass its safety check ({check}), so nothing was changed.");
+        }
+        if let Some(free) = free_bytes.filter(|free| *free < before) {
+            bail!(
+                "Shrinking needs about {} MB of free disk space and only {} MB is free, so nothing was changed.",
+                before / 1_048_576,
+                free / 1_048_576
+            );
+        }
+        let meaning_removed = if drop_meaning { self.db.execute("DELETE FROM word_vecs", [])? } else { 0 };
+        // Joins every piece of the search index into one and drops what deleted files left behind.
+        self.db.execute("INSERT INTO texts(texts) VALUES ('optimize')", [])?;
+        self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        self.db.execute_batch("VACUUM")?;
+        self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        let (after, _) = self.sizes()?;
+        Ok(ShrinkReport { before, after, meaning_removed })
     }
 
     /// Files skipped because reading them took too long.

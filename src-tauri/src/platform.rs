@@ -66,6 +66,23 @@ pub fn lower_priority() {
     }
 }
 
+/// Bytes of free room on the disk that holds `path`, if it can be told.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::ffi::CString::new(path.parent().unwrap_or(path).as_os_str().as_bytes()).ok()?;
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir` is a valid C string and `stats` is a zeroed statvfs the call fills in.
+        (unsafe { libc::statvfs(dir.as_ptr(), &mut stats) } == 0).then(|| stats.f_bavail as u64 * stats.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// True while a laptop battery is being drained.
 pub fn on_battery() -> bool {
     #[cfg(target_os = "linux")]

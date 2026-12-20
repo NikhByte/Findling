@@ -49,6 +49,13 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
   const [confirmClear, setConfirmClear] = useState(false);
   const [diagnosed, setDiagnosed] = useState(false);
   const [unreadable, setUnreadable] = useState<string[] | null>(null);
+  const [shrink, setShrink] = useState<{ state: 'idle' | 'working' | 'done' | 'failed'; text?: string }>({ state: 'idle' });
+  const shrinkIndex = () => {
+    setShrink({ state: 'working' });
+    invoke<{ before: number; after: number }>('shrink_index')
+      .then((r) => setShrink({ state: 'done', text: `Done: ${bytes(r.before)} is now ${bytes(r.after)}.` }))
+      .catch((e) => setShrink({ state: 'failed', text: String(e) }));
+  };
   const { settings, roots, excluded } = overview;
   const theme = settings.theme ?? 'system';
 
@@ -189,6 +196,14 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
             <button className="button" onClick={onOpenData}>Open data folder</button>
             <button
               className="button"
+              disabled={shrink.state === 'working'}
+              title="Joins the search index into one piece and gives unused space back to the disk. Reading waits meanwhile."
+              onClick={shrinkIndex}
+            >
+              {shrink.state === 'working' ? 'Shrinking…' : 'Shrink the index'}
+            </button>
+            <button
+              className="button"
               onClick={() => {
                 if (confirmClear) onRescan(false, true);
                 setConfirmClear(!confirmClear);
@@ -198,7 +213,12 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
               {confirmClear ? 'Click again to rebuild' : 'Rebuild index'}
             </button>
           </div>
-          <p className="text-(--dim)">None of these change your files. Findling {version}.</p>
+          {shrink.state === 'working' && <p className="text-(--accent)">Making the index smaller. This can take several minutes. Searching may be a little slower meanwhile; reading waits and then carries on by itself.</p>}
+          {shrink.text && <p className={shrink.state === 'failed' ? 'text-(--accent)' : ''}>{shrink.text}</p>}
+          <p className="text-(--dim)">
+            None of these change your files. Shrink the index is safe to run any time: it checks the index first and needs free disk space about the size of the index.
+            {overview.index_free_bytes > 50 * 1024 * 1024 && ` About ${bytes(overview.index_free_bytes)} inside the file is unused.`} Findling {version}.
+          </p>
         </Section>
 
         <Section title="Diagnostics">
