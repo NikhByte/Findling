@@ -61,7 +61,7 @@ export interface Overview {
   counts: { all: number; image: number; pdf: number; text: number; failed: number; slow: number };
   suggestions: string[];
   saved: string[];
-  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string };
+  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string; photos?: string };
   status: Status;
   autostart: boolean;
   index_bytes: number;
@@ -69,6 +69,7 @@ export interface Overview {
   program: string;
   skipped_code: number;
   skipped_projects: number;
+  skipped_photos: number;
 }
 
 export const fileName = (path: string) => path.split('/').pop() ?? path;

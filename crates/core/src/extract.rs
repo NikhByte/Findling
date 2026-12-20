@@ -37,6 +37,20 @@ pub fn is_code(path: &Path) -> bool {
         .is_some_and(|e| CODE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// Words in a file name that say it is a screen capture.
+const SCREENSHOT_NAMES: &[&str] = &["screenshot", "screen shot", "screen_shot", "screen-shot", "screencap", "screen capture", "screen_capture"];
+
+/// Formats a camera does not write, so a file in one of them was made by software: a screenshot, a scan, an export.
+const MADE_BY_SOFTWARE: &[&str] = &["png", "webp", "bmp", "tif", "tiff"];
+
+/// Whether a picture is a screenshot or other made-by-software image rather than a camera photo. A camera photo is
+/// a JPEG (or HEIC) that is not named like a screenshot.
+pub fn looks_like_screenshot(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    SCREENSHOT_NAMES.iter().any(|n| name.contains(n)) || MADE_BY_SOFTWARE.contains(&ext.as_str())
+}
+
 pub fn is_project(dir: &Path) -> bool {
     PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
 }

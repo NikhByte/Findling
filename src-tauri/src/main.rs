@@ -242,7 +242,7 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
     })
 }
 
-const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery", "pictures"];
+const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery", "pictures", "photos"];
 
 #[derive(Serialize)]
 struct Overview {
@@ -262,6 +262,8 @@ struct Overview {
     /// Files and project folders left out by the code rules, at the last look.
     skipped_code: usize,
     skipped_projects: usize,
+    /// Camera photos left unread because only screenshots are read.
+    skipped_photos: usize,
 }
 
 /// How many files contain each typed word, for the chips under the search box.
@@ -305,6 +307,7 @@ async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
         status: indexer.status(),
         skipped_code: skipped.0,
         skipped_projects: skipped.1,
+        skipped_photos: index.setting("skipped_photos").map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0),
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         autostart: platform::autostart_enabled(),
         index_bytes: std::fs::metadata(&db).map_or(0, |m| m.len()),
@@ -318,7 +321,7 @@ async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) ->
         return Err("unknown setting".into());
     }
     open_index()?.set_setting(&key, &value).map_err(fail)?;
-    if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" {
+    if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" || key == "photos" {
         indexer.rescan();
     }
     Ok(())
@@ -604,7 +607,7 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
     Ok(format!(
         "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}, skipped as too slow {}\n\
          Index size: {} bytes\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
-         Text in pictures: {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
+         Text in pictures: {}, photos read: {}, camera photos left unread {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
         app.package_info().version,
         system,
         std::env::consts::ARCH,
@@ -616,6 +619,8 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
         setting("pause_on_battery"),
         setting("include_code"),
         if status.problem.as_deref().is_some_and(|p| p.starts_with("Images are skipped")) { "model missing" } else { "ready" },
+        if setting("photos") == "all" { "all pictures" } else { "screenshots only" },
+        index.setting("skipped_photos").ok().flatten().unwrap_or_else(|| "0".into()),
         if status.meaning_ready { "installed" } else { "not installed" },
         setting("meaning"),
         vectors,

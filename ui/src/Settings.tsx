@@ -101,6 +101,19 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           )}
         </Section>
 
+        <Section title="Text in pictures">
+          <div className="flex gap-2">
+            {[['screenshots', 'Screenshots only'], ['all', 'All pictures']].map(([id, label]) => (
+              <button key={id} className={`button ${(settings.photos ?? 'screenshots') === id ? 'primary' : ''}`} onClick={() => onSetting('photos', id)}>{label}</button>
+            ))}
+          </div>
+          <p className="text-(--dim)">
+            Reading the words in a picture takes a few seconds each, so a phone folder with tens of thousands of photos takes hours.
+            Screenshots only reads pictures named like a screenshot, and PNG, WebP, BMP and TIFF files. Camera photos (JPEG) wait until you choose All pictures.
+            {settings.photos !== 'all' && overview.skipped_photos > 0 && ` ${overview.skipped_photos.toLocaleString()} ${overview.skipped_photos === 1 ? 'photo is' : 'photos are'} not being read. They stay on disk; nothing is deleted.`}
+          </p>
+        </Section>
+
         {/* Search by meaning is parked for a later version (see MEANING_ENABLED in the indexer). */}
 
         <Section title="Search pictures by what they show">

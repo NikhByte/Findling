@@ -733,6 +733,25 @@ fn a_file_that_takes_too_long_is_given_up_on_and_told_to_stop() {
 }
 
 #[test]
+fn screenshots_are_told_from_camera_photos() {
+    let yes = ["Screenshot_20260101.jpg", "Screenshot from 2026-01-01 10-00-00.png", "Screen Shot 2020.jpeg", "scan.tiff", "chat.PNG", "a/b/export.webp"];
+    let no = ["IMG_1234.jpg", "IMG-20260101-WA0001.jpg", "PXL_20260101.JPG", "DSC00012.jpeg", "photo.heic", "20260101_101010.jpg"];
+    assert!(yes.iter().all(|n| extract::looks_like_screenshot(Path::new(n))), "screenshots and software-made pictures are read");
+    assert!(no.iter().all(|n| !extract::looks_like_screenshot(Path::new(n))), "camera photos wait for the all pictures choice");
+}
+
+#[test]
+fn camera_photos_are_left_unread_unless_asked_for() {
+    let (_tmp, docs, mut index) = setup();
+    for name in ["IMG_1.jpg", "IMG_2.jpg", "Screenshot_1.png"] {
+        fs::write(docs.join(name), "not really a picture").unwrap();
+    }
+    assert_eq!(refresh(&mut index).skipped_photos, 2, "by default only the screenshot is wanted");
+    index.set_setting("photos", "all").unwrap();
+    assert_eq!(refresh(&mut index).skipped_photos, 0, "all pictures means no photo is left out");
+}
+
+#[test]
 fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start() {
     let (_tmp, docs, mut index) = setup();
     let (slow, broken) = (docs.join("slow.txt"), docs.join("broken.txt"));

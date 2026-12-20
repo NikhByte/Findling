@@ -65,6 +65,8 @@ pub struct IndexReport {
     /// Left out as code or data files, and as software project folders.
     pub skipped_code: usize,
     pub skipped_projects: usize,
+    /// Camera photos not read yet, because only screenshots are read unless "photos" is set to "all".
+    pub skipped_photos: usize,
     /// The first file that could not be saved, if any; the scan carries on past it.
     pub problem: Option<String>,
 }
@@ -562,6 +564,7 @@ impl Index {
         // Folders can sit inside other added folders, so the same file may be reached twice.
         let mut visited: HashSet<String> = HashSet::new();
         let include_code = self.setting("include_code")?.as_deref() == Some("true");
+        let all_pictures = self.setting("photos")?.as_deref() == Some("all");
         let skipped_projects = std::cell::Cell::new(0);
         for root in &roots {
             let walk = WalkDir::new(root).into_iter().filter_entry(|e| {
@@ -590,10 +593,6 @@ impl Index {
                 if meta.len() > kind.limit_for(entry.path()) {
                     continue;
                 }
-                // Without the models, leave images for later instead of marking them failed.
-                if kind == Kind::Image && ocr.is_none() {
-                    continue;
-                }
                 let mtime = meta
                     .modified()
                     .ok()
@@ -603,6 +602,15 @@ impl Index {
                 let old = known.remove(path);
                 if matches!(old, Some((_, m, s)) if m == mtime && s == size) {
                     report.unchanged += 1;
+                    continue;
+                }
+                // Camera photos are only read when asked for. One already in the index keeps being kept up to date.
+                if kind == Kind::Image && !all_pictures && old.is_none() && !extract::looks_like_screenshot(entry.path()) {
+                    report.skipped_photos += 1;
+                    continue;
+                }
+                // Without the models, leave images for later instead of marking them failed.
+                if kind == Kind::Image && ocr.is_none() {
                     continue;
                 }
                 pending.push(Pending { path: path.to_owned(), kind, mtime, size, old: old.map(|o| o.0) });
@@ -643,8 +651,11 @@ impl Index {
             }
         }
 
-        // Cheap files first so search is useful at once, then newest first.
-        pending.sort_by_key(|p| (p.kind == Kind::Image, p.kind == Kind::Pdf, -p.mtime));
+        // Cheap files first so search is useful at once, then screenshots before photos, newest first.
+        pending.sort_by_cached_key(|p| {
+            let photo = p.kind == Kind::Image && !extract::looks_like_screenshot(Path::new(&p.path));
+            (p.kind == Kind::Image, p.kind == Kind::Pdf, photo, -p.mtime)
+        });
         pending.dedup_by(|a, b| a.path == b.path);
         let total = pending.len();
         let mut late: Vec<JoinHandle<()>> = Vec::new();

@@ -218,6 +218,7 @@ impl Indexer {
                         !worker.restart.load(Ordering::SeqCst) && !worker.hold.load(Ordering::SeqCst)
                     })?;
                     index.set_setting("skipped", &format!("{},{}", report.skipped_code, report.skipped_projects))?;
+                    index.set_setting("skipped_photos", &report.skipped_photos.to_string())?;
                     // Hashes for files read before they existed, a few at a time.
                     while index.backfill_hashes(200)? > 0 && !worker.restart.load(Ordering::SeqCst) {}
                     // Meaning vectors for new words. Search works meanwhile and improves as this goes.
