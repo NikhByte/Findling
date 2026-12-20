@@ -1,3 +1,5 @@
+import type { DragEvent } from 'react';
+
 export interface Card {
   id: number;
   path: string;
@@ -6,6 +8,8 @@ export interface Card {
   snippet: string;
   terms: string[];
   via: string | null;
+  /** The word in `via` was found by its meaning. */
+  sense: boolean;
   similar: number;
   score: number | null;
   counts: [string, number][];
@@ -55,8 +59,8 @@ export interface Overview {
   counts: { all: number; image: number; pdf: number; text: number; failed: number };
   suggestions: string[];
   saved: string[];
-  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string };
-  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; eta: number | null };
+  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string };
+  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number };
   autostart: boolean;
   index_bytes: number;
   data_dir: string;
@@ -79,3 +83,11 @@ export const duration = (seconds: number) =>
 
 export const bytes = (n: number) =>
   n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+/** Lets a result be dragged out of the window into a file manager or another app. */
+export const dragFile = (e: DragEvent, path: string) => {
+  const uri = 'file://' + path.split('/').map(encodeURIComponent).join('/');
+  e.dataTransfer.setData('text/uri-list', uri);
+  e.dataTransfer.setData('text/plain', path);
+  e.dataTransfer.effectAllowed = 'copy';
+};

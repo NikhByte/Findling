@@ -347,3 +347,319 @@ fn identical_files_share_their_text_and_hashes_fill_in_later() {
     // Text files are not hashed; pictures and PDFs are, so only the backfill has nothing to do here.
     assert_eq!(index.backfill_hashes(10).unwrap(), 0);
 }
+
+fn stand_in_model() -> Arc<Meaning> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meaning");
+    Arc::new(Meaning::load(&dir).unwrap())
+}
+
+/// Reads every waiting word, a few at a time as the app does.
+fn embed_all(index: &Index) {
+    while index.embed_pending(3).unwrap() > 0 {}
+}
+
+#[test]
+fn the_model_places_words_of_one_topic_close_together() {
+    use meaning::Embedder;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meaning");
+    let model = meaning::Onnx::load(&dir).unwrap();
+    let words: Vec<String> = ["kettle", "teapot", "invoice", "Kettle"].map(String::from).to_vec();
+    let v = model.embed(&words).unwrap();
+    let cos = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+    assert!(cos(&v[0], &v[1]) > 0.8, "kettle and teapot should be close");
+    assert!(cos(&v[0], &v[2]) < 0.3, "kettle and invoice should be far apart");
+    assert!(cos(&v[0], &v[3]) > 0.99, "case does not change the meaning");
+    // One at a time or in a group gives the same vector.
+    let alone = model.embed(&words[1..2]).unwrap();
+    assert!(cos(&v[1], &alone[0]) > 0.99);
+}
+
+#[test]
+fn finds_files_by_meaning_and_each_word_still_has_to_match() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("shelf.txt"), "a teapot on the shelf, and the receipt\n").unwrap();
+    fs::write(docs.join("money.txt"), "invoice due on friday\n").unwrap();
+    fs::write(docs.join("fruit.txt"), "banana bread recipe\n").unwrap();
+    refresh(&mut index);
+
+    // Without the model only the spelling counts.
+    assert!(names(&index, "kettle").is_empty());
+
+    index.set_meaning(Some(stand_in_model()));
+    assert_eq!(index.meaning_progress().unwrap().0, 0);
+    embed_all(&index);
+    assert_eq!(index.meaning_progress().unwrap().1, 0);
+
+    let hits = index.search("kettle", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].path.ends_with("shelf.txt"));
+    assert!(hits[0].sense, "the result says it was found by meaning");
+    assert_eq!(hits[0].via.as_deref(), Some("teapot"));
+
+    // Every typed word must match, by its spelling or by its meaning.
+    assert_eq!(names(&index, "kettle bill"), ["shelf.txt"]);
+    assert_eq!(names(&index, "kettle passport"), Vec::<String>::new());
+    // A word that is really there still matches by itself, and nothing else is pulled in.
+    assert_eq!(names(&index, "banana"), ["fruit.txt"]);
+    assert_eq!(names(&index, "bill"), ["money.txt", "shelf.txt"]);
+}
+
+#[test]
+fn meaning_vectors_are_rebuilt_when_the_model_changes() {
+    struct Fake(&'static str);
+    impl meaning::Embedder for Fake {
+        fn id(&self) -> String {
+            self.0.to_owned()
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "teapot kettle\n").unwrap();
+    refresh(&mut index);
+    index.set_meaning(Some(Arc::new(Meaning::new(Box::new(Fake("one"))))));
+    embed_all(&index);
+    assert_eq!(index.meaning_progress().unwrap(), (2, 0));
+    // New words are picked up without redoing the old ones.
+    fs::write(docs.join("b.txt"), "saucepan\n").unwrap();
+    refresh(&mut index);
+    assert_eq!(index.meaning_progress().unwrap(), (2, 1));
+    embed_all(&index);
+    assert_eq!(index.meaning_progress().unwrap(), (3, 0));
+    // Another model starts the list again.
+    index.set_meaning(Some(Arc::new(Meaning::new(Box::new(Fake("two"))))));
+    assert_eq!(index.embed_pending(1).unwrap(), 2);
+}
+
+#[test]
+fn picks_links_emails_amounts_dates_and_references_out_of_text() {
+    let text = "Order #AB-123456 placed 14 Mar 2026.\nTotal ₹1,299.50 (was $15.00). Pay at https://shop.example.com/pay?id=7.\n\
+                Mail help@shop.example.com. Tracking: 1Z999AA10123456784, due 2026-03-20 and 03/04/2026.\n\
+                Order status: shipped. Again help@shop.example.com";
+    let found = info::find(text);
+    let of = |kind: &str| -> Vec<&str> { found.iter().filter(|f| f.kind == kind).map(|f| f.value.as_str()).collect() };
+    assert_eq!(of("link"), ["https://shop.example.com/pay?id=7"]);
+    assert_eq!(of("email"), ["help@shop.example.com"]);
+    assert_eq!(of("amount"), ["₹1,299.50", "$15.00"]);
+    assert_eq!(of("date"), ["14 Mar 2026", "2026-03-20", "03/04/2026"]);
+    assert_eq!(of("reference"), ["AB-123456", "1Z999AA10123456784"]);
+    assert!(info::find("nothing to see here").is_empty());
+}
+
+/// A zip file holding the given parts, built the way word processors do.
+fn zip_of(parts: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in parts {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn reads_word_excel_powerpoint_opendocument_and_epub_files() {
+    let (_tmp, docs, mut index) = setup();
+    let docx = zip_of(&[(
+        "word/document.xml",
+        r#"<w:document><w:body><w:p><w:r><w:t xml:space="preserve">Quarterly </w:t></w:r><w:r><w:t>budget &amp; plan</w:t></w:r></w:p>
+           <w:p><w:r><w:instrText>HYPERLINK "secretfield"</w:instrText></w:r><w:r><w:t>second paragraph</w:t></w:r></w:p></w:body></w:document>"#,
+    )]);
+    let xlsx = zip_of(&[
+        ("xl/sharedStrings.xml", "<sst><si><t>Teapot inventory</t></si><si><t>Shelf</t></si></sst>"),
+        ("xl/worksheets/sheet1.xml", r#"<row><c t="inlineStr"><is><t>Alpha</t></is></c><c><v>7</v></c><c t="inlineStr"><is><t>Beta</t></is></c></row>"#),
+    ]);
+    let pptx = zip_of(&[
+        ("ppt/slides/slide10.xml", "<p:sld><a:p><a:r><a:t>Tenth slide</a:t></a:r></a:p></p:sld>"),
+        ("ppt/slides/slide2.xml", "<p:sld><a:p><a:r><a:t>Second slide</a:t></a:r></a:p></p:sld>"),
+    ]);
+    let odt = zip_of(&[("content.xml", "<office:text><text:p>Hello <text:span>from</text:span> writer</text:p><text:p>Dos&#233;</text:p></office:text>")]);
+    let epub = zip_of(&[("OEBPS/ch1.xhtml", "<html><head><style>p{color:red}</style></head><body><h1>Chapter</h1><p>Moby voyage</p></body></html>")]);
+    for (name, bytes) in [("plan.docx", &docx), ("stock.xlsx", &xlsx), ("deck.pptx", &pptx), ("note.odt", &odt), ("book.epub", &epub)] {
+        fs::write(docs.join(name), bytes).unwrap();
+    }
+    fs::write(docs.join("broken.docx"), b"not a zip").unwrap();
+    let report = refresh(&mut index);
+    assert_eq!((report.added, report.failed), (5, 1));
+
+    assert_eq!(names(&index, "quarterly budget"), ["plan.docx"]);
+    assert_eq!(names(&index, "budget & plan"), ["plan.docx"]);
+    assert_eq!(names(&index, "secretfield"), Vec::<String>::new(), "field codes are not text");
+    assert_eq!(names(&index, "teapot shelf"), ["stock.xlsx"]);
+    assert_eq!(names(&index, "slide"), ["deck.pptx"]);
+    assert_eq!(names(&index, "writer"), ["note.odt"]);
+    assert_eq!(names(&index, "dosé"), ["note.odt"]);
+    assert_eq!(names(&index, "voyage"), ["book.epub"]);
+    assert_eq!(names(&index, "color"), Vec::<String>::new(), "style rules are not text");
+
+    // Neighbouring cells stay apart.
+    let sheet = index.search("alpha", 5).unwrap();
+    assert!(index.file(sheet[0].id).unwrap().body.contains("Alpha Beta"));
+
+    // Slides come in order, and the text is what the preview shows.
+    let hit = index.search("slide", 5).unwrap();
+    let body = index.file(hit[0].id).unwrap().body;
+    assert!(body.find("Second").unwrap() < body.find("Tenth").unwrap());
+}
+
+#[test]
+fn reads_email_files_with_encoded_headers_and_multipart_bodies() {
+    let (_tmp, docs, mut index) = setup();
+    let plain = "From: Shop <help@shop.example.com>\r\nTo: me@example.com\r\nSubject: =?UTF-8?B?UmVjZWlwdCBmb3IgeW91ciBrZXR0bGU=?=\r\nDate: Mon, 3 Mar 2026 10:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nYour order AB-445566 shipped. Caf=C3=A9 voucher=\r\n inside.\r\n";
+    let multi = "From: a@example.com\nSubject: Trip\nContent-Type: multipart/alternative; boundary=\"XX\"\n\n--XX\nContent-Type: text/html\n\n<p>html only passport</p>\n--XX\nContent-Type: text/plain\nContent-Transfer-Encoding: base64\n\ncGxhaW4gYm9hcmRpbmcgcGFzcw==\n--XX\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=\"x.pdf\"\nContent-Transfer-Encoding: base64\n\nJVBERi0xLjQ=\n--XX--\n";
+    fs::write(docs.join("order.eml"), plain).unwrap();
+    fs::write(docs.join("trip.eml"), multi).unwrap();
+    assert_eq!(refresh(&mut index).added, 2);
+    assert_eq!(names(&index, "receipt for your kettle"), ["order.eml"], "encoded subject");
+    assert_eq!(names(&index, "AB-445566"), ["order.eml"]);
+    assert_eq!(names(&index, "café voucher inside"), ["order.eml"], "quoted-printable and soft line breaks");
+    assert_eq!(names(&index, "plain boarding pass"), ["trip.eml"], "the plain part, decoded");
+    assert!(names(&index, "passport").is_empty(), "the html copy and attachments are not used when plain text exists");
+    assert_eq!(names(&index, "help@shop.example.com"), ["order.eml"]);
+}
+
+#[test]
+fn suggests_words_and_counts_files_by_month() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "invoice invoicing inventory ink\n").unwrap();
+    fs::write(docs.join("b.txt"), "invoice again, 100%_sure\n").unwrap();
+    let old = docs.join("old.txt");
+    fs::write(&old, "kettle\n").unwrap();
+    // 2026-03-14 12:00 UTC.
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_773_489_600);
+    fs::File::options().write(true).open(&old).unwrap().set_modified(when).unwrap();
+    refresh(&mut index);
+
+    assert_eq!(index.suggest("inv", 5).unwrap(), ["invoice", "inventory", "invoicing"]);
+    assert_eq!(index.suggest("invoic", 5).unwrap(), ["invoice", "invoicing"]);
+    assert!(index.suggest("invoice", 5).unwrap().is_empty(), "the word itself is not suggested");
+    assert!(index.suggest("i", 5).unwrap().is_empty(), "one letter is too little");
+    assert!(index.suggest("%%", 5).unwrap().is_empty(), "wildcards are literal");
+
+    let months = index.timeline(12).unwrap();
+    assert_eq!(months.iter().map(|(_, n)| n).sum::<usize>(), 3);
+    assert_eq!(months.last().unwrap(), &("2026-03".to_owned(), 1));
+    // The month chips search with date:YYYY-MM.
+    assert_eq!(names(&index, "date:2026-03"), ["old.txt"]);
+    assert_eq!(names(&index, "kettle date:2026-04"), Vec::<String>::new());
+}
+
+/// The picture model, a stand-in that sees only average colour, finds pictures by colour words.
+#[test]
+fn pictures_are_found_by_words() {
+    let (tmp, docs, mut index) = setup();
+    for (name, rgb) in [("a.png", [220u8, 20, 20]), ("b.png", [20, 20, 220]), ("c.png", [20, 220, 20])] {
+        image::RgbImage::from_pixel(64, 64, image::Rgb(rgb)).save(docs.join(name)).unwrap();
+    }
+    for (i, name) in ["a.png", "b.png", "c.png"].iter().enumerate() {
+        let path = docs.join(name).to_string_lossy().into_owned();
+        index
+            .db
+            .execute(
+                "INSERT INTO files (id, path, kind, mtime, size, failed, pages) VALUES (?1, ?2, 'image', 0, 0, 0, '[]')",
+                params![i as i64 + 1, path],
+            )
+            .unwrap();
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pictures");
+    index.set_clip(Some(Arc::new(Clip::load(&dir).unwrap())));
+    assert_eq!(index.embed_pictures(2).unwrap(), 1);
+    assert_eq!(index.embed_pictures(2).unwrap(), 0);
+    for (word, file) in [("red", "a.png"), ("blue", "b.png"), ("green", "c.png")] {
+        let found = index.pictures(word).unwrap();
+        assert_eq!(found.len(), 1, "{word}");
+        assert!(found[0].path.ends_with(file), "{word}: {}", found[0].path);
+        assert_eq!(found[0].score, Some(100));
+    }
+    // Words the model does not know match nothing.
+    assert!(index.pictures("zebra").unwrap().is_empty());
+    drop(tmp);
+}
+
+#[test]
+fn folders_inside_folders_do_not_stop_the_scan() {
+    let (tmp, docs, mut index) = setup();
+    let shots = docs.join("Screenshots");
+    let deep = shots.join("2026/december");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(docs.join("top.txt"), "pinecone top").unwrap();
+    fs::write(shots.join("mid.txt"), "pinecone middle").unwrap();
+    fs::write(deep.join("low.txt"), "pinecone low").unwrap();
+    // The inner folders, and one file inside them, are also added on their own.
+    index.add_root(&shots).unwrap();
+    index.add_root(&deep).unwrap();
+    index.add_root(&deep.join("low.txt")).unwrap();
+
+    let first = refresh(&mut index);
+    assert_eq!(first.added, 3);
+    assert_eq!(names(&index, "pinecone"), ["low.txt", "mid.txt", "top.txt"]);
+
+    // A later scan must not fail on files it already knows, and must still see new ones.
+    fs::write(shots.join("fresh.txt"), "pinecone fresh").unwrap();
+    let second = index.refresh(None, &mut |_, _, _| true).expect("a rescan with nested folders must not fail");
+    assert_eq!((second.added, second.unchanged, second.failed), (1, 3, 0));
+    assert_eq!(names(&index, "pinecone").len(), 4);
+
+    // Taking the outer folder away keeps what the inner ones still cover.
+    index.remove_root(&docs.canonicalize().unwrap().to_string_lossy()).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "pinecone"), ["fresh.txt", "low.txt", "mid.txt"]);
+    drop(tmp);
+}
+
+#[test]
+fn reads_common_code_files_only_when_asked_and_drops_them_when_turned_off() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("notes.md"), "marmot notes").unwrap();
+    for (name, body) in [("tool.py", "# marmot"), ("main.rs", "// marmot"), ("run.sh", "# marmot"), ("lib.c", "/* marmot */"), ("App.java", "// marmot"), ("page.tsx", "// marmot")] {
+        fs::write(docs.join(name), body).unwrap();
+    }
+    let off = refresh(&mut index);
+    assert_eq!(names(&index, "marmot"), ["notes.md"]);
+    assert_eq!(off.skipped_code, 6);
+
+    index.set_setting("include_code", "true").unwrap();
+    let on = refresh(&mut index);
+    assert_eq!(on.added, 6);
+    assert_eq!(names(&index, "marmot").len(), 7);
+
+    index.set_setting("include_code", "false").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "marmot"), ["notes.md"]);
+
+    // And on again: they come back, which is what the switch promises.
+    index.set_setting("include_code", "true").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "marmot").len(), 7);
+}
+
+#[test]
+fn skips_virtual_environments_and_forgets_ones_already_indexed() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("mine.py"), "# mine kestrel").unwrap();
+    // A virtual environment under any name, and an installed library folder.
+    let env = docs.join("project/env/lib/python3/site-packages/somelib");
+    fs::create_dir_all(&env).unwrap();
+    fs::write(docs.join("project/env/pyvenv.cfg"), "home = /usr/bin").unwrap();
+    fs::write(env.join("lib.py"), "# library kestrel").unwrap();
+    fs::create_dir_all(docs.join("other/site-packages")).unwrap();
+    fs::write(docs.join("other/site-packages/pkg.py"), "# package kestrel").unwrap();
+    fs::write(docs.join("project/app.py"), "# app kestrel").unwrap();
+    index.set_setting("include_code", "true").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "kestrel"), ["app.py", "mine.py"]);
+
+    // Something indexed before the rule existed is forgotten on the next scan, files untouched.
+    let old = docs.join("project/env/lib/stale.py");
+    fs::write(&old, "# stale kestrel").unwrap();
+    index.db.execute("DELETE FROM roots", []).unwrap();
+    index.add_root(&docs.join("project/env/lib")).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "kestrel"), ["stale.py"]);
+    index.db.execute("DELETE FROM roots", []).unwrap();
+    index.add_root(&docs).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "kestrel"), ["app.py", "mine.py"]);
+    assert!(old.exists());
+}

@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useState, type ReactNode } from 'react';
 import { bytes, tilde, type Overview } from './api';
 
@@ -46,6 +47,8 @@ const KEYS = [
 
 export function Settings({ overview, version, onClose, onSetting, onAutostart, onAdd, onRemoveRoot, onRestore, onRescan, onOpenData }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
+  const [diagnosed, setDiagnosed] = useState(false);
+  const [unreadable, setUnreadable] = useState<string[] | null>(null);
   const { settings, roots, excluded } = overview;
   const theme = settings.theme ?? 'system';
 
@@ -86,7 +89,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
         <Section title="What to index">
           <Toggle
             label="Include code and data files"
-            hint="Files such as .json, .html and .xml, and folders that are software projects. Off keeps results to documents, notes, PDFs and pictures."
+            hint="Source code (.py, .rs, .js, .java and similar), data files such as .json, .html and .xml, and folders that are software projects. Off keeps results to documents, notes, PDFs and pictures."
             on={settings.include_code === 'true'}
             onChange={(on) => onSetting('include_code', String(on))}
           />
@@ -95,6 +98,38 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
               Left out at the last look: {overview.skipped_code} code and data {overview.skipped_code === 1 ? 'file' : 'files'}
               {overview.skipped_projects > 0 && `, ${overview.skipped_projects} project ${overview.skipped_projects === 1 ? 'folder' : 'folders'}`}. Your files are untouched.
             </p>
+          )}
+        </Section>
+
+        <Section title="Search by meaning">
+          <Toggle
+            label="Also find words that mean the same"
+            hint="Searching for kettle can also find a file that says teapot. A small model runs on this computer; nothing is sent anywhere. Every word you type still has to be found, by spelling or by meaning."
+            on={settings.meaning !== 'off'}
+            onChange={(on) => onSetting('meaning', on ? 'on' : 'off')}
+          />
+          {!overview.status.meaning_ready ? (
+            <p className="text-(--dim)">The meaning model is not installed, so only spelling is used. See the README for how to add it.</p>
+          ) : settings.meaning === 'off' ? null : overview.status.meaning_waiting > 0 ? (
+            <p className="text-(--dim)">Learning your words: {overview.status.meaning_done.toLocaleString()} done, {overview.status.meaning_waiting.toLocaleString()} to go. Search works meanwhile and gets better as this finishes.</p>
+          ) : (
+            <p className="text-(--dim)">Ready: {overview.status.meaning_done.toLocaleString()} words understood.</p>
+          )}
+        </Section>
+
+        <Section title="Search pictures by what they show">
+          <Toggle
+            label="Find photos and screenshots by describing them"
+            hint="Typing red car or a whiteboard with diagrams can find pictures that contain no text. A small model runs on this computer; nothing is sent anywhere."
+            on={settings.pictures !== 'off'}
+            onChange={(on) => onSetting('pictures', on ? 'on' : 'off')}
+          />
+          {!overview.status.pictures_ready ? (
+            <p className="text-(--dim)">The picture model is not installed, so pictures are found by their text only. See the README for how to add it.</p>
+          ) : settings.pictures === 'off' ? null : overview.status.pictures_waiting > 0 ? (
+            <p className="text-(--dim)">Looking at your pictures: {overview.status.pictures_waiting.toLocaleString()} to go. Search works meanwhile.</p>
+          ) : (
+            <p className="text-(--dim)">Ready: all pictures have been looked at.</p>
           )}
         </Section>
 
@@ -117,6 +152,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
 
         <Section title="Reading and background">
           <Toggle label="Pause reading" hint="Nothing new is read. What is already indexed stays searchable." on={settings.paused === 'true'} onChange={(on) => onSetting('paused', String(on))} />
+          <Toggle label="Pause reading on battery" hint="Waits for the charger, then carries on by itself. Good for long first reads on a laptop." on={settings.pause_on_battery === 'true'} onChange={(on) => onSetting('pause_on_battery', String(on))} />
           <Toggle label="Keep running when the window is closed" hint="Findling stays in the tray and keeps reading new files." on={settings.close_to_tray === 'true'} onChange={(on) => onSetting('close_to_tray', String(on))} />
           <Toggle label="Start when I sign in" hint="Starts hidden in the tray." on={overview.autostart} onChange={onAutostart} />
         </Section>
@@ -163,6 +199,33 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
             </button>
           </div>
           <p className="text-(--dim)">None of these change your files. Findling {version}.</p>
+        </Section>
+
+        <Section title="Diagnostics">
+          <p className="text-(--dim)">If something is wrong, this copies a short report to paste into a bug report: versions, counts and settings. It has no file names and no file contents, and nothing is sent anywhere.</p>
+          <div className="flex flex-wrap gap-2">
+            <button className="button" onClick={() => invoke<string>('diagnostics').then((t) => navigator.clipboard.writeText(t)).then(() => setDiagnosed(true)).catch(() => {})}>
+              {diagnosed ? 'Copied' : 'Copy diagnostics'}
+            </button>
+            {overview.counts.failed > 0 && (
+              <button className="button" onClick={() => (unreadable ? setUnreadable(null) : invoke<string[]>('unreadable').then(setUnreadable).catch(() => {}))}>
+                {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed} unreadable files`}
+              </button>
+            )}
+          </div>
+          {unreadable && (
+            <ul className="selectable max-h-40 overflow-auto font-mono text-xs space-y-0.5">
+              {unreadable.map((p) => <li key={p} className="truncate" title={p}>{tilde(p)}</li>)}
+            </ul>
+          )}
+        </Section>
+
+        <Section title="Privacy and what is installed">
+          <p>Everything stays on this computer. Findling has no network code: it does not look anything up, send anything, or check for updates. Your files are only ever read, never changed.</p>
+          <p className="text-(--dim)">
+            Text in pictures and scans: {overview.status.problem?.startsWith('Images are skipped') ? 'model not installed, so pictures are skipped' : 'ready'}.
+            {' '}Search by meaning: {overview.status.meaning_ready ? 'model installed' : 'model not installed, spelling only'}.
+          </p>
         </Section>
       </div>
     </div>

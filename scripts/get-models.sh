@@ -32,3 +32,22 @@ sha256sum -c <<'SUMS'
 090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f  det.onnx
 6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884  rec.onnx
 SUMS
+
+# Meaning model for "kettle finds teapot": BGE small (English), an 8-bit ONNX export, about 35 MB.
+# It is optional. Without it Findling searches by spelling only.
+meaning="./meaning"   # the script is already inside the models folder
+mkdir -p "$meaning"
+hub="https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main"
+curl -fsSL "$hub/onnx/model_quantized.onnx" -o "$meaning/model.onnx"
+curl -fsSL "$hub/tokenizer.json" -o "$meaning/tokenizer.json"
+echo "meaning model: $(du -h "$meaning/model.onnx" | cut -f1)"
+
+# Picture model for "red car finds photos of red cars": CLIP ViT-B/32, 8-bit, about 150 MB. Optional.
+# It needs vision.onnx (picture to vector), text.onnx (words to vector) and tokenizer.json.
+pictures="./pictures"
+mkdir -p "$pictures"
+hub="https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main"
+curl -fsSL "$hub/onnx/vision_model_quantized.onnx" -o "$pictures/vision.onnx"
+curl -fsSL "$hub/onnx/text_model_quantized.onnx" -o "$pictures/text.onnx"
+curl -fsSL "$hub/tokenizer.json" -o "$pictures/tokenizer.json"
+echo "picture model: $(du -ch "$pictures"/*.onnx | tail -1 | cut -f1)"

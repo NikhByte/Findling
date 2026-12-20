@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod indexer;
+mod platform;
+#[cfg(target_os = "linux")]
+mod provider;
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -8,14 +11,13 @@ use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use findling_core::extract::render_page;
-use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use findling_core::library::{Counts, Folder};
 use findling_core::{default_db_path, marks, Index, Kind, Mark, Mode, Scope, Sort, WordCount};
 use indexer::{Indexer, Status};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 const MAX_PREVIEW_LINES: usize = 3000;
@@ -45,6 +47,8 @@ struct Card {
     snippet: String,
     terms: Vec<String>,
     via: Option<String>,
+    /// The related word was found by its meaning.
+    sense: bool,
     similar: usize,
     score: Option<u8>,
     counts: Vec<(String, usize)>,
@@ -63,6 +67,7 @@ async fn search(
     mode: String,
     partial: bool,
     limit: usize,
+    indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Card>> {
     let sort = match sort.as_str() {
         "newest" => Sort::Newest,
@@ -76,7 +81,20 @@ async fn search(
         _ => Mode::All,
     };
     let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
-    let hits = open_index()?.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
+    let mut index = open_index()?;
+    if index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
+        index.set_meaning(indexer.meaning());
+    }
+    let mut hits = index.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
+    // Pictures that look like the words, after the text matches. Only for plain words.
+    let plain = !query.contains(':') && !query.contains('"') && query.trim().chars().count() >= 3;
+    if plain && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
+        if let Some(clip) = indexer.clip() {
+            index.set_clip(Some(clip));
+            let seen: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
+            hits.extend(index.pictures(&query).unwrap_or_default().into_iter().filter(|h| !seen.contains(&h.id)));
+        }
+    }
     Ok(hits
         .into_iter()
         .map(|h| Card {
@@ -87,6 +105,7 @@ async fn search(
             snippet: h.snippet,
             terms: h.terms,
             via: h.via,
+            sense: h.sense,
             similar: h.similar,
             score: h.score,
             counts: h.counts,
@@ -95,6 +114,13 @@ async fn search(
             thumb: h.thumb.map(|t| data_url("image/jpeg", &t)),
         })
         .collect())
+}
+
+/// Links, emails, amounts, dates and reference numbers found in a file's text.
+#[tauri::command]
+async fn info(id: i64) -> Reply<Vec<findling_core::info::Found>> {
+    let file = open_index()?.file(id).map_err(fail)?;
+    Ok(findling_core::info::find(&file.body))
 }
 
 #[derive(Serialize)]
@@ -213,7 +239,7 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
     })
 }
 
-const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed"];
+const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery", "pictures"];
 
 #[derive(Serialize)]
 struct Overview {
@@ -277,7 +303,7 @@ async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
         skipped_code: skipped.0,
         skipped_projects: skipped.1,
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
-        autostart: autostart_file().is_some_and(|f| f.is_file()),
+        autostart: platform::autostart_enabled(),
         index_bytes: std::fs::metadata(&db).map_or(0, |m| m.len()),
         data_dir: db.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
     })
@@ -289,7 +315,7 @@ async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) ->
         return Err("unknown setting".into());
     }
     open_index()?.set_setting(&key, &value).map_err(fail)?;
-    if key == "paused" || key == "include_code" {
+    if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" {
         indexer.rescan();
     }
     Ok(())
@@ -335,6 +361,19 @@ async fn thumbnail(id: i64) -> Reply<String> {
         .to_rgb8()
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
         .map_err(fail)?;
+    Ok(data_url("image/jpeg", jpeg.get_ref()))
+}
+
+/// A small picture of one PDF page (counting from 1), for the page strip in the preview.
+#[tauri::command]
+async fn page_thumb(id: i64, page: usize) -> Reply<String> {
+    let file = open_index()?.file(id).map_err(fail)?;
+    if file.kind != Kind::Pdf {
+        return Err("only PDFs have pages".into());
+    }
+    let picture = render_page(&file.path, page, 24).map_err(fail)?;
+    let mut jpeg = Cursor::new(Vec::new());
+    picture.thumbnail(140, 200).to_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).map_err(fail)?;
     Ok(data_url("image/jpeg", jpeg.get_ref()))
 }
 
@@ -396,6 +435,7 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
 }
 
 /// Brings a trashed file back to where it was.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[tauri::command]
 async fn undo_trash(path: String) -> Reply<()> {
     use trash::os_limited::{list, restore_all};
@@ -403,6 +443,13 @@ async fn undo_trash(path: String) -> Reply<()> {
     found.sort_by_key(|i| i.time_deleted);
     let newest = found.pop().ok_or("it is no longer in the trash")?;
     restore_all([newest]).map_err(fail)
+}
+
+/// macOS gives no way to list or restore the trash from here; the file stays in the Trash.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[tauri::command]
+async fn undo_trash(_path: String) -> Reply<()> {
+    Err("Restore it from the Trash in Finder".into())
 }
 
 /// Puts the picture, or a PDF page, on the clipboard. The web view cannot do this itself.
@@ -420,16 +467,8 @@ async fn copy_image(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
         Kind::Text => return Err("text files have no picture".into()),
     };
     let rgba = picture.into_rgba8();
-    let (width, height) = (rgba.width() as i32, rgba.height() as i32);
-    let bytes = rgba.into_raw();
-    // The clipboard belongs to the window's thread.
-    app.run_on_main_thread(move || {
-        let pixels = Pixbuf::from_mut_slice(bytes, Colorspace::Rgb, true, 8, width, height, width * 4);
-        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
-        clipboard.set_image(&pixels);
-        clipboard.store();
-    })
-    .map_err(fail)
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    platform::copy_image(&app, rgba.into_raw(), width, height)
 }
 
 /// Moves an indexed file to the desktop's trash, from where it can be restored.
@@ -452,29 +491,12 @@ async fn open_path(path: String) -> Reply<()> {
     if !allowed {
         return Err("not one of your folders".into());
     }
-    xdg_open(target)
-}
-
-fn autostart_file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("autostart").join("findling.desktop"))
+    platform::open(target)
 }
 
 #[tauri::command]
 async fn set_autostart(on: bool) -> Reply<()> {
-    let file = autostart_file().ok_or("no configuration folder")?;
-    if !on {
-        return match std::fs::remove_file(file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
-            _ => Ok(()),
-        };
-    }
-    let exe = std::env::current_exe().map_err(fail)?;
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Findling\nExec=\"{}\" --hidden\nTerminal=false\n",
-        exe.display()
-    );
-    std::fs::create_dir_all(file.parent().ok_or("no configuration folder")?).map_err(fail)?;
-    std::fs::write(file, entry).map_err(fail)
+    platform::set_autostart(on)
 }
 
 #[tauri::command]
@@ -520,25 +542,111 @@ async fn remove_root(path: String, indexer: State<'_, Indexer>) -> Reply<()> {
     Ok(())
 }
 
-fn xdg_open(target: &Path) -> Reply<()> {
-    let mut child = std::process::Command::new("xdg-open").arg(target).spawn().map_err(fail)?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
-}
-
 /// Takes an id, so only indexed files can be opened.
 #[tauri::command]
 async fn open_item(id: i64, folder: bool) -> Reply<()> {
     let file = open_index()?.file(id).map_err(fail)?;
-    match file.path.parent() {
-        Some(parent) if folder => xdg_open(parent),
-        _ => xdg_open(&file.path),
-    }
+    if folder { platform::reveal(&file.path) } else { platform::open(&file.path) }
 }
 
 #[tauri::command]
 fn close_window(window: tauri::Window) -> Reply<()> {
     window.close().map_err(fail)
+}
+
+/// Hides the window the call came from. The quick-open window is kept for the next time.
+#[tauri::command]
+fn hide_window(window: tauri::Window) -> Reply<()> {
+    window.hide().map_err(fail)
+}
+
+/// Brings up the main window, from the quick-open window.
+#[tauri::command]
+fn open_main(app: tauri::AppHandle) {
+    show(&app);
+    if let Some(window) = app.get_webview_window("quick") {
+        let _ = window.hide();
+    }
+}
+
+/// Paths of the files that could not be read.
+#[tauri::command]
+async fn unreadable() -> Reply<Vec<String>> {
+    open_index()?.failed_paths(200).map_err(fail)
+}
+
+/// A plain-text report for a bug report: versions, counts and settings. No file names or contents.
+#[tauri::command]
+async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Reply<String> {
+    let index = open_index()?;
+    let counts = index.counts().map_err(fail)?;
+    let status = indexer.status();
+    let system = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_owned())))
+        .unwrap_or_else(|| std::env::consts::OS.to_owned());
+    let db = default_db_path().map_err(fail)?;
+    let setting = |key: &str| index.setting(key).ok().flatten().unwrap_or_else(|| "default".into());
+    let (vectors, waiting) = index.meaning_progress().map_err(fail)?;
+    Ok(format!(
+        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}\n\
+         Index size: {} bytes\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
+         Text in pictures: {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
+        app.package_info().version,
+        system,
+        std::env::consts::ARCH,
+        index.roots().map_err(fail)?.len(),
+        counts.all, counts.image, counts.pdf, counts.text, counts.failed,
+        std::fs::metadata(&db).map_or(0, |m| m.len()),
+        if status.paused { "paused" } else if status.indexing { "in progress" } else { "idle" },
+        setting("speed"),
+        setting("pause_on_battery"),
+        setting("include_code"),
+        if status.problem.as_deref().is_some_and(|p| p.starts_with("Images are skipped")) { "model missing" } else { "ready" },
+        if status.meaning_ready { "installed" } else { "not installed" },
+        setting("meaning"),
+        vectors,
+        waiting,
+        status.problem.unwrap_or_else(|| "none".into()),
+    ))
+}
+
+/// Words that start with what was typed, for the search box.
+#[tauri::command]
+async fn suggest(prefix: String) -> Reply<Vec<String>> {
+    open_index()?.suggest(&prefix, 6).map_err(fail)
+}
+
+/// Files per month, newest first, for the home band.
+#[tauri::command]
+async fn timeline() -> Reply<Vec<(String, usize)>> {
+    open_index()?.timeline(18).map_err(fail)
+}
+
+/// The small centred search window. Shown if hidden, hidden if it is already in front.
+fn toggle_quick(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("quick") {
+        if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.set_focus();
+            let _ = window.emit("quick-shown", ());
+        }
+        return;
+    }
+    let built = tauri::WebviewWindowBuilder::new(app, "quick", tauri::WebviewUrl::App("index.html?quick=1".into()))
+        .title("Findling")
+        .inner_size(680.0, 460.0)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .center()
+        .build();
+    if let Ok(window) = built {
+        let _ = window.set_focus();
+    }
 }
 
 fn show(app: &tauri::AppHandle) {
@@ -581,10 +689,23 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 fn main() {
+    // GNOME starts the app this way to ask for search results. No window, no single-instance check.
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|a| a == "--search-provider") {
+        if let Err(e) = provider::run() {
+            eprintln!("search provider: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         // Running the command again shows the window, or closes it if it is in front.
         // Bind it to a desktop shortcut.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.iter().any(|a| a == "--quick") {
+                toggle_quick(app);
+                return;
+            }
             match app.get_webview_window("main") {
                 Some(window) if window.is_focused().unwrap_or(false) => {
                     let _ = window.minimize();
@@ -599,7 +720,13 @@ fn main() {
             // Without a tray the app still works; closing then quits.
             let tray = add_tray(app).is_ok();
             app.manage(HasTray(tray));
-            if tray && std::env::args().any(|a| a == "--hidden") {
+            if tray && std::env::args().any(|a| a == "--quick") {
+                // Started by the quick-open shortcut: only the small window, the main one stays hidden.
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                toggle_quick(app.handle());
+            } else if tray && std::env::args().any(|a| a == "--hidden") {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
@@ -615,7 +742,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())

@@ -1,7 +1,26 @@
 {
   "bundle": {
-    "targets": ["deb"],
-    "linux": { "deb": { "depends": ["poppler-utils", "libwebkit2gtk-4.1-0", "libgtk-3-0", "libayatana-appindicator3-1"] } },
-    "resources": { "models/": "models/", "../THIRD_PARTY.md": "THIRD_PARTY.md", "../LICENSE": "LICENSE" }
+    "targets": [
+      "deb"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "poppler-utils",
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1"
+        ],
+        "files": {
+          "/usr/share/dbus-1/services/app.findling.SearchProvider.service": "../packaging/app.findling.SearchProvider.service",
+          "/usr/share/gnome-shell/search-providers/app.findling.search-provider.ini": "../packaging/app.findling.search-provider.ini"
+        }
+      }
+    },
+    "resources": {
+      "models/": "models/",
+      "../THIRD_PARTY.md": "THIRD_PARTY.md",
+      "../LICENSE": "LICENSE"
+    }
   }
 }

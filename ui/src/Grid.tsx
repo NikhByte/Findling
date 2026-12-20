@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { fileName, shortDate, type Card } from './api';
+import { dragFile, fileName, shortDate, type Card } from './api';
 import { Highlight } from './Highlight';
 import { MatchCrop } from './MatchCrop';
 
@@ -60,6 +60,8 @@ export function Grid({ cards, selected, onSelect, onView, size }: Props) {
         <button
           key={card.id}
           data-selected={card.id === selected}
+          draggable
+          onDragStart={(e) => dragFile(e, card.path)}
           onClick={() => onSelect(card.id)}
           onDoubleClick={() => onView(card.id)}
           className={`text-left rounded-lg overflow-hidden border-2 bg-(--panel) cursor-pointer ${card.id === selected ? 'border-(--accent)' : 'border-(--line)'}`}
@@ -68,7 +70,7 @@ export function Grid({ cards, selected, onSelect, onView, size }: Props) {
           <MatchCrop card={card} className="mx-1.5 mt-1.5 max-h-16" />
           <div className="px-2 py-1.5">
             <div className="truncate text-xs font-medium"><Highlight text={fileName(card.path)} words={card.terms} /></div>
-            <div className="truncate text-[11px] text-(--dim)">{[card.score !== null && `${card.score}%`, card.similar > 0 ? `+${card.similar} near-identical` : card.via ? `similar word: ${card.via}` : shortDate(card.modified)].filter(Boolean).join(' · ')}</div>
+            <div className="truncate text-[11px] text-(--dim)">{[card.score !== null && `${card.score}%`, card.similar > 0 ? `+${card.similar} near-identical` : card.via ? `${card.sense ? 'by meaning' : 'similar word'}: ${card.via}` : shortDate(card.modified)].filter(Boolean).join(' · ')}</div>
           </div>
         </button>
       ))}

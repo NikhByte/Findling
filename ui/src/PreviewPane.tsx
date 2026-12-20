@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { bytes, fileName, folderName, shortDate, type Preview } from './api';
+import { Details } from './Details';
 import { Highlight } from './Highlight';
 import { Menu, MenuItem } from './Menu';
+import { PageStrip } from './PageStrip';
 import { useStored } from './stored';
 
 interface Props {
@@ -23,9 +25,24 @@ interface Props {
 
 export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, onCopy, onCopySource, copied, onCopyPath, onCopyImage, onTrash, onBack }: Props) {
   // 'width' and 'height' fit the picture to the window; a number is a percentage of its real size.
-  const [fit, setFit] = useStored<string>('fit', 'width');
-  const [percent, setPercent] = useStored<number>('percent', 100);
+  // Only Width or Height is remembered. A zoom level applies to the picture it was set on, so the
+  // next picture always opens fitted and never inherits a tiny or huge size.
+  const [fitPref, setFitPref] = useStored<string>('fit', 'width');
+  const [percent, setPercent] = useState(100);
+  const [zoomed, setZoomed] = useState(false);
+  const fit = zoomed ? 'percent' : fitPref === 'height' ? 'height' : 'width';
+  const setFit = (next: string) => {
+    if (next === 'percent') setZoomed(true);
+    else {
+      setZoomed(false);
+      setFitPref(next);
+    }
+  };
   const [matchAt, setMatchAt] = useState(0);
+  // The hand tool drags the picture around; a middle-button drag always does.
+  const [tool, setTool] = useStored<string>('tool', 'select');
+  const [strip, setStrip] = useStored<string>('strip', 'on');
+  const panning = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
   const picture = useRef<HTMLImageElement>(null);
   const marks = useRef<(HTMLDivElement | null)[]>([]);
   const fullWidth = fit === 'percent';
@@ -56,6 +73,10 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
     else scroller.current?.scrollTo(0, 0);
   };
   useEffect(() => setMatchAt(0), [preview]);
+  useEffect(() => {
+    setZoomed(false);
+    setPercent(100);
+  }, [preview.path]);
   useEffect(showMatch, [preview, fit, percent, matchAt]);
 
   const zoom = (factor: number) => {
@@ -100,6 +121,9 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
             <button className="button" aria-label="Next page" disabled={preview.page >= preview.page_count} onClick={() => onPage(preview.page + 1)}>›</button>
           </div>
         )}
+        {preview.kind === 'pdf' && preview.page_count > 1 && (
+          <button className={`button ${strip === 'on' ? 'primary' : ''}`} aria-pressed={strip === 'on'} onClick={() => setStrip(strip === 'on' ? 'off' : 'on')}>Pages</button>
+        )}
         {onBack && <button className="button" onClick={onBack}>‹ Grid</button>}
         {preview.marks.length > 1 && (
           <div className="flex items-center gap-1.5 text-xs text-(--dim)">
@@ -117,6 +141,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
               {fit === 'percent' ? `${percent}%` : '100%'}
             </button>
             <button className="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
+            <button className={`button ${tool === 'pan' ? 'primary' : ''}`} aria-pressed={tool === 'pan'} title="Hand tool: drag the picture. The middle mouse button does this too." onClick={() => setTool(tool === 'pan' ? 'select' : 'pan')}>✋ Pan</button>
           </div>
         )}
         <Menu label={copied ? 'Copied' : 'Copy'}>
@@ -132,12 +157,25 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
         <button className="button primary" onClick={() => onOpen(false)}>Open</button>
       </header>
 
-      <div ref={scroller} className="flex-1 overflow-auto p-4">
+      <Details id={preview.id} />
+
+      <div className="flex-1 min-h-0 flex">
+      {preview.kind === 'pdf' && preview.page_count > 1 && strip === 'on' && (
+        <PageStrip id={preview.id} count={preview.page_count} page={preview.page} found={preview.match_pages} onPage={onPage} />
+      )}
+      <div ref={scroller} className="flex-1 min-w-0 overflow-auto p-4">
         {preview.image ? (
           <div
-            className="relative mx-auto w-fit shadow-lg cursor-crosshair touch-none"
-            title="Click a line, or drag over several, to copy just that text"
+            className={`relative mx-auto w-fit shadow-lg touch-none ${tool === 'pan' ? 'cursor-grab' : 'cursor-crosshair'}`}
+            title={tool === 'pan' ? 'Drag to move the picture' : 'Click a line, or drag over several, to copy just that text'}
             onPointerDown={(e) => {
+              const box = scroller.current;
+              if (box && (tool === 'pan' || e.button === 1)) {
+                e.preventDefault();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                panning.current = { x: e.clientX, y: e.clientY, left: box.scrollLeft, top: box.scrollTop };
+                return;
+              }
               if (e.button !== 0) return;
               e.preventDefault();
               e.currentTarget.setPointerCapture(e.pointerId);
@@ -145,12 +183,18 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
               setDrag({ x0: x, y0: y, x1: x, y1: y });
             }}
             onPointerMove={(e) => {
+              const start = panning.current;
+              if (start && scroller.current) {
+                scroller.current.scrollLeft = start.left - (e.clientX - start.x);
+                scroller.current.scrollTop = start.top - (e.clientY - start.y);
+                return;
+              }
               if (!drag) return;
               const { x, y } = point(e);
               setDrag({ ...drag, x1: x, y1: y });
             }}
-            onPointerUp={release}
-            onPointerCancel={() => setDrag(null)}
+            onPointerUp={() => { if (panning.current) panning.current = null; else release(); }}
+            onPointerCancel={() => { panning.current = null; setDrag(null); }}
           >
             <img
               src={preview.image}
@@ -216,6 +260,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
             ))}
           </div>
         )}
+      </div>
       </div>
     </section>
   );

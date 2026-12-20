@@ -2,19 +2,28 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { duration, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
+import { dragFile, duration, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
 import { FilterBar } from './FilterBar';
 import { Grid } from './Grid';
 import { MatchCrop } from './MatchCrop';
 import { isFilter, tokens } from './queryTokens';
 import { useStored } from './stored';
 import { Highlight } from './Highlight';
+import { Home } from './Home';
+import { Suggestions, remember, useSuggestions, complete } from './Suggest';
 import { PreviewPane } from './PreviewPane';
 import { Settings } from './Settings';
 import { Sidebar, type Scope } from './Sidebar';
 
 const BADGE = { text: 'TXT', pdf: 'PDF', image: 'IMG' };
 const PAGE = 120;
+
+/** What each result size changes: picture, text, spacing and the cut-out of the match. */
+const SIZES: Record<string, { thumb: string; name: string; snippet: string; pad: string; crop: string }> = {
+  compact: { thumb: 'w-9 h-9', name: 'text-sm', snippet: 'text-xs truncate', pad: 'py-1.5', crop: '' },
+  comfortable: { thumb: 'w-14 h-14', name: 'text-sm', snippet: 'text-xs line-clamp-2', pad: 'py-2.5', crop: 'max-h-28' },
+  large: { thumb: 'w-24 h-24', name: 'text-base', snippet: 'text-sm leading-6 line-clamp-4', pad: 'py-4', crop: 'max-h-72' },
+};
 
 export default function App() {
   const [query, setQuery] = useState('');
@@ -32,7 +41,7 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState('');
-  const [undo, setUndo] = useState<string | null>(null);
+  const [undo, setUndo] = useState<string[] | null>(null);
   const [error, setError] = useState('');
   const [picked, setPicked] = useState<number[]>([]);
   const [version, setVersion] = useState('');
@@ -41,12 +50,25 @@ export default function App() {
   const [listWidth, setListWidth] = useStored<number>('listWidth', 380);
   const [tile, setTile] = useStored<number>('tile', 220);
   const [mode, setMode] = useStored<string>('mode', 'all');
-  const [minScore, setMinScore] = useStored<number>('minScore', 0);
+  // The relevance choice belongs to the search it was made for: a new search starts at Any, and a
+  // restart does too, so a forgotten Strong can never hide matches.
+  const [relevance, setRelevance] = useState({ query: '', min: 0 });
+  const minScore = relevance.query === query ? relevance.min : 0;
+  const setMinScore = (min: number) => setRelevance({ query, min });
+  const [hidden, setHidden] = useState(0);
   const [partial, setPartial] = useState(false);
   const [loading, setLoading] = useState(true);
   const [took, setTook] = useState<number | null>(null);
   const [tipSeen, setTipSeen] = useStored<number>('tipSeen', 0);
   const [counts, setCounts] = useState<WordCount[]>([]);
+  // Several results picked with Ctrl or Shift for copying, opening or trashing together.
+  const [checked, setChecked] = useState<number[]>([]);
+  const [bulkTrash, setBulkTrash] = useState(false);
+  // A large preview over the results, from the Space key.
+  const [lookingNow, setLookingNow] = useState(false);
+  // The dropdown under the search box opens when it is clicked or typed in, not when the window starts.
+  const [dropdown, setDropdown] = useState(false);
+  const suggestions = useSuggestions(query);
 
   const report = useCallback((e: unknown) => setError(String(e)), []);
   const reload = useCallback(() => {
@@ -84,6 +106,7 @@ export default function App() {
         setTook(Math.round(performance.now() - started));
         setLoading(false);
         const found = minScore ? all.filter((c) => c.score === null || c.score >= minScore) : all;
+        setHidden(all.length - found.length);
         setCards(found);
         setSelected((id) => (found.some((c) => c.id === id) ? id : (found[0]?.id ?? null)));
       })
@@ -111,6 +134,7 @@ export default function App() {
     setQuery(query.replace(/"[^"]*"|\S+/g, (token) => (token.replace(/"/g, '').toLowerCase() === word ? '' : token)).replace(/\s+/g, ' ').trimStart());
   const scored = cards.some((c) => c.score !== null);
   useEffect(() => setViewing(false), [query, scope, view]);
+  useEffect(() => { setChecked([]); setBulkTrash(false); }, [query, scope, view]);
   useEffect(() => setPage(null), [selected, query]);
   useEffect(() => {
     setPicked([]);
@@ -126,7 +150,7 @@ export default function App() {
   const modified = card?.modified;
   // A string, so an unchanged list does not reload the preview.
   const terms = JSON.stringify(card?.terms ?? []);
-  const previewing = !grid || viewing;
+  const previewing = !grid || viewing || lookingNow;
   useEffect(() => {
     if (selected === null || !previewing) {
       setPreview(null);
@@ -175,15 +199,58 @@ export default function App() {
     const path = cards.find((c) => c.id === id)?.path ?? null;
     setTrashing(null);
     setViewing(false);
+    setLookingNow(false);
     invoke('trash_item', { id })
       .then(() => {
         setCards((current) => current.filter((c) => c.id !== id));
         setSelected(null);
-        setUndo(path);
-        window.setTimeout(() => setUndo((now) => (now === path ? null : now)), 10000);
+        if (path) offerUndo([path]);
         reload();
       })
       .catch(report);
+  };
+  const offerUndo = (paths: string[]) => {
+    setUndo(paths);
+    window.setTimeout(() => setUndo((now) => (now === paths ? null : now)), 10000);
+  };
+  // Trashes the checked files one by one, and keeps going if one cannot be moved.
+  const trashChecked = async () => {
+    const ids = checked;
+    setBulkTrash(false);
+    const done: string[] = [];
+    for (const id of ids) {
+      const path = cards.find((c) => c.id === id)?.path;
+      try {
+        await invoke('trash_item', { id });
+        if (path) done.push(path);
+      } catch (e) {
+        report(e);
+      }
+    }
+    setCards((current) => current.filter((c) => !ids.includes(c.id) || !done.includes(c.path)));
+    setChecked([]);
+    setSelected(null);
+    if (done.length) offerUndo(done);
+    reload();
+  };
+  const openChecked = () => checked.forEach((id) => open(id, false));
+  const copyChecked = () => {
+    const paths = cards.filter((c) => checked.includes(c.id)).map((c) => c.path).join('\n');
+    navigator.clipboard.writeText(paths).then(() => say(`${checked.length} paths copied`)).catch(report);
+  };
+  // Ctrl toggles one result, Shift picks the stretch from the current one.
+  const click = (e: React.MouseEvent, id: number) => {
+    if (e.ctrlKey || e.metaKey) {
+      setChecked((now) => (now.includes(id) ? now.filter((x) => x !== id) : [...new Set([...(now.length ? now : selected !== null ? [selected] : []), id])]));
+      setSelected(id);
+    } else if (e.shiftKey && selected !== null) {
+      const [a, b] = [cards.findIndex((c) => c.id === selected), cards.findIndex((c) => c.id === id)].sort((x, y) => x - y);
+      setChecked(cards.slice(a, b + 1).map((c) => c.id));
+    } else {
+      setChecked([]);
+      setSelected(id);
+    }
+    input.current?.focus();
   };
   const removeRoot = (path: string) => {
     setScope({ kind: scope.kind, folder: null });
@@ -217,6 +284,12 @@ export default function App() {
       setShowSettings((v) => !v);
       return;
     }
+    // Space on an empty search box, or Ctrl+Space, is a quick look at the selected file.
+    if (e.key === ' ' && (e.ctrlKey || (!query && document.activeElement === input.current)) && selected !== null && !showSettings) {
+      e.preventDefault();
+      setLookingNow((v) => !v);
+      return;
+    }
     if (showSettings) {
       if (e.key === 'Escape') setShowSettings(false);
       return;
@@ -241,8 +314,13 @@ export default function App() {
     } else if (e.key === 'g' && e.ctrlKey) {
       e.preventDefault();
       setting('view', grid ? 'list' : 'grid');
+    } else if (e.key === 'a' && e.ctrlKey && !query && document.activeElement === input.current) {
+      e.preventDefault();
+      setChecked(cards.map((c) => c.id));
     } else if (e.key === 'Escape') {
-      if (picked.length) setPicked([]);
+      if (lookingNow) setLookingNow(false);
+      else if (checked.length) { setChecked([]); setBulkTrash(false); }
+      else if (picked.length) setPicked([]);
       else if (viewing) setViewing(false);
       else if (query) setQuery('');
       else if (scope.kind || scope.folder) setScope({ kind: null, folder: null });
@@ -336,15 +414,33 @@ export default function App() {
           <circle cx="10" cy="10" r="6.5" />
           <path d="M15 15l5.5 5.5" />
         </svg>
-        <input
-          ref={input}
-          autoFocus
-          aria-label="Search"
-          placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
-          value={query}
-          onChange={(e) => { setQuery(e.target.value); setShowSettings(false); }}
-          className="flex-1 min-w-0 bg-transparent text-base outline-none! px-1"
-        />
+        <div className="relative flex-1 min-w-0">
+          <input
+            ref={input}
+            autoFocus
+            aria-label="Search"
+            placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
+            onClick={() => setDropdown(true)}
+            onBlur={() => setDropdown(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'Tab' && suggestions.length && !e.shiftKey) {
+                e.preventDefault();
+                setQuery(complete(query, suggestions[0]));
+              } else if (e.key === 'Enter') {
+                remember(query);
+                setDropdown(false);
+              } else if (e.key === 'Escape') {
+                setDropdown(false);
+              }
+            }}
+            className="w-full bg-transparent text-base outline-none! px-1"
+          />
+          {dropdown && !showSettings && (
+            <Suggestions query={query} words={suggestions} onPick={(next) => { setQuery(next); setDropdown(false); input.current?.focus(); }} />
+          )}
+        </div>
         {query.trim() && (
           <button className="button" aria-pressed={isSaved} onClick={() => run('set_saved', { query: query.trim(), keep: !isSaved })}>
             {isSaved ? '★ Saved' : '☆ Save'}
@@ -429,6 +525,11 @@ export default function App() {
                         <button key={value} title={value ? `${value}% or more of the best result` : 'Show everything'} aria-pressed={minScore === value} onClick={() => setMinScore(Number(value))} className={`px-2 py-0.5 cursor-pointer ${minScore === value ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
                       ))}
                     </span>
+                    {hidden > 0 && (
+                      <button className="underline cursor-pointer text-(--accent)" onClick={() => setMinScore(0)}>
+                        {hidden} weaker {hidden === 1 ? 'match' : 'matches'} hidden · show
+                      </button>
+                    )}
                   </span>
                 )}
                 {grid ? (
@@ -476,6 +577,8 @@ export default function App() {
               </div>
             )}
 
+            {!query && !hasFilters && !scope.kind && !scope.folder && files > 0 && <Home files={files} onQuery={(q) => { setQuery(q); input.current?.focus(); }} />}
+
             {!query && tipSeen < 1 && cards.length > 0 && (
               <div className="flex items-center gap-3 px-3 py-1.5 border-b border-(--line) bg-(--soft) text-xs">
                 <span className="flex-1">
@@ -496,24 +599,46 @@ export default function App() {
                   {!grid && (
                     <>
                     <ul className="shrink-0 overflow-auto flex flex-col" style={{ width: listWidth }}>
+                      {checked.length > 0 && (
+                        <li className="sticky top-0 z-10 flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-white text-xs">
+                          <span className="font-medium">{checked.length} selected</span>
+                          {bulkTrash ? (
+                            <>
+                              <span>Move {checked.length} files to the trash?</span>
+                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={trashChecked}>Move</button>
+                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(false)}>Cancel</button>
+                            </>
+                          ) : (
+                            <>
+                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyChecked}>Copy paths</button>
+                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={openChecked}>Open</button>
+                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(true)}>Trash</button>
+                              <button className="ml-auto rounded px-2 py-0.5 cursor-pointer underline" onClick={() => setChecked([])}>Clear</button>
+                            </>
+                          )}
+                        </li>
+                      )}
                       {cards.map((item) => (
                         <li key={item.id} className="border-b border-(--line)/60">
                           <button
                             data-selected={item.id === selected}
-                            onClick={() => { setSelected(item.id); input.current?.focus(); }}
+                            aria-pressed={checked.includes(item.id)}
+                            draggable
+                            onDragStart={(e) => dragFile(e, item.path)}
+                            onClick={(e) => click(e, item.id)}
                             onDoubleClick={() => open(item.id, false)}
-                            className={`w-full flex flex-col gap-2 text-left px-3 py-2.5 border-l-3 cursor-pointer ${item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
+                            className={`w-full flex flex-col gap-2 text-left px-3 ${SIZES[density]?.pad ?? SIZES.comfortable.pad} border-l-3 cursor-pointer ${checked.includes(item.id) ? 'border-(--accent) bg-(--accent)/15' : item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
                           >
                             <div className="flex gap-3 w-full">
-                              <div className="w-12 h-12 shrink-0 rounded-md overflow-hidden bg-(--soft) border border-(--line) flex items-center justify-center text-[10px] font-semibold text-(--dim)">
+                              <div className={`${SIZES[density]?.thumb ?? SIZES.comfortable.thumb} shrink-0 rounded-md overflow-hidden bg-(--soft) border border-(--line) flex items-center justify-center text-[10px] font-semibold text-(--dim)`}>
                                 {item.thumb ? <img src={item.thumb} alt="" className="w-full h-full object-contain" /> : BADGE[item.kind]}
                               </div>
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
-                                  <span className="truncate flex-1 text-sm font-medium"><Highlight text={fileName(item.path)} words={item.terms} /></span>
+                                  <span className={`truncate flex-1 font-medium ${SIZES[density]?.name ?? 'text-sm'}`}><Highlight text={fileName(item.path)} words={item.terms} /></span>
                                   {item.score !== null && <span title="Match, compared with the best result" className="shrink-0 rounded-full border border-(--line) bg-(--soft) px-1.5 text-[11px] tabular-nums">{item.score}%</span>}
                                 </div>
-                                <div className={`text-xs text-(--dim) ${density === 'compact' ? 'truncate' : density === 'large' ? 'line-clamp-3' : 'line-clamp-2'}`}><Highlight text={item.snippet} words={item.terms} /></div>
+                                <div className={`text-(--dim) ${SIZES[density]?.snippet ?? SIZES.comfortable.snippet}`}><Highlight text={item.snippet} words={item.terms} /></div>
                                 {item.counts.length > 0 && (
                                   <div className="truncate text-[11px] text-(--dim)">
                                     {item.counts.map(([word, n]) => `${word} ×${n}`).join(' · ')}
@@ -521,12 +646,12 @@ export default function App() {
                                   </div>
                                 )}
                                 {item.similar > 0 && <div className="truncate text-[11px] text-(--accent)">+{item.similar} near-identical</div>}
-                                {item.via && <div className="truncate text-[11px] text-(--accent)">similar word: {item.via}</div>}
+                                {item.via && <div className="truncate text-[11px] text-(--accent)">{item.sense ? 'by meaning' : 'similar word'}: {item.via}</div>}
                                 <div className="truncate text-[11px] text-(--dim) opacity-80">{shortDate(item.modified)} · {folderName(item.path)}</div>
                               </div>
                             </div>
                             {density !== 'compact' && item.kind !== 'text' && (
-                              <MatchCrop card={item} className={density === 'large' ? 'max-h-52' : 'max-h-28'} />
+                              <MatchCrop card={item} className={SIZES[density]?.crop ?? SIZES.comfortable.crop} />
                             )}
                           </button>
                         </li>
@@ -584,10 +709,10 @@ export default function App() {
         {notice && <span className="text-(--ink)">{notice}</span>}
         {undo && (
           <span className="text-(--ink)">
-            Moved to the trash.{' '}
+            {undo.length === 1 ? 'Moved to the trash.' : `Moved ${undo.length} files to the trash.`}{' '}
             <button
               className="underline cursor-pointer text-(--accent)"
-              onClick={() => invoke('undo_trash', { path: undo }).then(() => { setUndo(null); say('Put back'); reload(); }).catch(report)}
+              onClick={() => Promise.all(undo.map((path) => invoke('undo_trash', { path }))).then(() => { setUndo(null); say('Put back'); reload(); }).catch(report)}
             >
               Undo
             </button>
@@ -595,6 +720,15 @@ export default function App() {
         )}
         <span className="ml-auto whitespace-nowrap">Ctrl+G grid · Ctrl+, settings{version && ` · ${version}`}</span>
       </footer>
+
+      {lookingNow && selected !== null && (
+        <div className="fixed inset-0 z-30 bg-black/50 flex items-center justify-center p-6" role="dialog" aria-label="Quick look" onClick={() => setLookingNow(false)}>
+          <div className="w-full h-full max-w-5xl rounded-xl overflow-hidden border border-(--line) bg-(--panel) flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="flex-1 min-h-0 flex">{previewPane}</div>
+            <div className="px-4 py-1.5 border-t border-(--line) text-[11px] text-(--dim)">Space or Esc closes</div>
+          </div>
+        </div>
+      )}
 
       {trashing !== null && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center" role="dialog" aria-label="Move to trash">

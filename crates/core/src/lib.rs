@@ -1,12 +1,18 @@
 //! Findling's index: watch chosen folders, store their text in SQLite, search it.
 
 pub mod extract;
+pub mod info;
 pub mod library;
+pub mod mail;
+pub mod clip;
+pub mod meaning;
 pub mod ocr;
+pub mod office;
 pub mod query;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
@@ -16,10 +22,12 @@ use serde::Serialize;
 use walkdir::{DirEntry, WalkDir};
 
 pub use extract::{Kind, TextLine};
+use clip::Clip;
+use meaning::Meaning;
 use query::Query;
 use ocr::Ocr;
 
-const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__", "venv"];
+const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__", "venv", "site-packages", "bower_components"];
 const SNIPPET_CHARS: usize = 160;
 /// With this many exact matches, related and near words are not needed.
 const ENOUGH: usize = 8;
@@ -53,6 +61,8 @@ pub struct IndexReport {
     /// Left out as code or data files, and as software project folders.
     pub skipped_code: usize,
     pub skipped_projects: usize,
+    /// The first file that could not be saved, if any; the scan carries on past it.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +77,8 @@ pub struct Hit {
     pub terms: Vec<String>,
     /// Set when the file matched through a related or near word.
     pub via: Option<String>,
+    /// True when one of those words was found by its meaning, not from the built-in lists.
+    pub sense: bool,
     /// Near-identical screenshots folded into this one.
     pub similar: usize,
     /// Percent of the best result in this search; none when there are no words to rank by.
@@ -176,6 +188,8 @@ pub struct FileInfo {
 
 pub struct Index {
     db: Connection,
+    meaning: Option<Arc<Meaning>>,
+    clip: Option<Arc<Clip>>,
 }
 
 pub fn data_dir() -> Result<PathBuf> {
@@ -223,9 +237,11 @@ impl Index {
              CREATE TABLE IF NOT EXISTS saved (query TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS excluded (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;",
+             CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS image_vecs (id INTEGER PRIMARY KEY, vec BLOB NOT NULL);",
         )?;
-        let mut index = Self { db };
+        let mut index = Self { db, meaning: None, clip: None };
         // An index made before content hashes existed gets the column.
         let has_hash = index
             .db
@@ -257,6 +273,102 @@ impl Index {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Lets searches also match words by meaning. Without it, only spelling is used.
+    pub fn set_meaning(&mut self, meaning: Option<Arc<Meaning>>) {
+        self.meaning = meaning;
+    }
+
+    /// Lets searches find pictures by what they show. Without it, only text is searched.
+    pub fn set_clip(&mut self, clip: Option<Arc<Clip>>) {
+        self.clip = clip;
+    }
+
+    /// Gives a batch of pictures their vectors. Returns how many are still waiting.
+    pub fn embed_pictures(&self, batch: usize) -> Result<usize> {
+        match &self.clip {
+            Some(clip) => clip.embed_pending(&self.db, batch),
+            None => Ok(0),
+        }
+    }
+
+    /// Pictures that look like the words, best first. Each carries a score relative to the best.
+    pub fn pictures(&self, words: &str) -> Result<Vec<Hit>> {
+        let Some(clip) = &self.clip else { return Ok(Vec::new()) };
+        let found = clip.look_like(&self.db, words)?;
+        let best = found.first().map_or(1.0, |f| f.1.max(0.001));
+        let mut out = Vec::new();
+        for (id, score) in found {
+            let row = self.db.query_row(
+                "SELECT path, kind, mtime, thumb FROM files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<Vec<u8>>>(3)?)),
+            );
+            let Ok((path, kind, modified, thumb)) = row else { continue };
+            out.push(Hit {
+                id,
+                path,
+                kind,
+                modified,
+                snippet: String::new(),
+                terms: Vec::new(),
+                via: Some("looks like it".to_owned()),
+                sense: true,
+                similar: 0,
+                score: Some((score / best * 100.0).round().clamp(1.0, 100.0) as u8),
+                counts: Vec::new(),
+                matched: 1,
+                total: 1,
+                look: None,
+                thumb,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Gives a batch of words their meaning vectors. Returns how many words are still waiting.
+    pub fn embed_pending(&self, batch: usize) -> Result<usize> {
+        match &self.meaning {
+            Some(meaning) => meaning.embed_pending(&self.db, batch),
+            None => Ok(0),
+        }
+    }
+
+    /// (words with a vector, words still waiting), for the settings page.
+    pub fn meaning_progress(&self) -> Result<(usize, usize)> {
+        let done: i64 = self.db.query_row("SELECT count(*) FROM word_vecs", [], |r| r.get(0))?;
+        let waiting = match &self.meaning {
+            Some(meaning) => meaning.pending(&self.db)?,
+            None => 0,
+        };
+        Ok((done as usize, waiting))
+    }
+
+    /// Words of the index that start with what was typed, shortest first, for the search box.
+    pub fn suggest(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        let prefix = prefix.to_lowercase();
+        if prefix.chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+        let escaped = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        Ok(self
+            .db
+            .prepare("SELECT word FROM vocab WHERE word LIKE ?1 ESCAPE '\\' AND word != ?2 ORDER BY length(word), word LIMIT ?3")?
+            .query_map(params![format!("{escaped}%"), prefix, limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many files were last changed in each month, newest month first.
+    pub fn timeline(&self, months: usize) -> Result<Vec<(String, usize)>> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT strftime('%Y-%m', mtime / 1000000000, 'unixepoch') AS month, count(*) FROM files
+                 WHERE mtime > 0 GROUP BY month ORDER BY month DESC LIMIT ?1",
+            )?
+            .query_map([months as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn saved(&self) -> Result<Vec<String>> {
@@ -322,6 +434,15 @@ impl Index {
         Ok(())
     }
 
+    /// Paths of files that could not be read, for the diagnostics list.
+    pub fn failed_paths(&self, limit: usize) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare("SELECT path FROM files WHERE failed = 1 ORDER BY path LIMIT ?1")?
+            .query_map([limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn failed_count(&self) -> Result<usize> {
         let sql = "SELECT count(*) FROM files WHERE failed = 1";
         Ok(self.db.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
@@ -344,6 +465,8 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?;
 
         let excluded = self.excluded()?;
+        // Folders can sit inside other added folders, so the same file may be reached twice.
+        let mut visited: HashSet<String> = HashSet::new();
         let include_code = self.setting("include_code")?.as_deref() == Some("true");
         let skipped_projects = std::cell::Cell::new(0);
         for root in &roots {
@@ -366,8 +489,11 @@ impl Index {
                 let (Some(kind), Some(path)) = (Kind::of(entry.path()), entry.path().to_str()) else {
                     continue;
                 };
+                if !visited.insert(path.to_owned()) {
+                    continue;
+                }
                 let Ok(meta) = entry.metadata() else { continue };
-                if meta.len() > kind.max_bytes() {
+                if meta.len() > kind.limit_for(entry.path()) {
                     continue;
                 }
                 // Without the models, leave images for later instead of marking them failed.
@@ -398,6 +524,17 @@ impl Index {
             })
         };
 
+        let mut skipped_dirs: HashMap<PathBuf, bool> = HashMap::new();
+        let mut in_skipped_dir = |file: &Path| -> bool {
+            let Some(root) = roots.iter().find(|r| file.starts_with(r)) else { return false };
+            file.ancestors().skip(1).take_while(|d| *d != Path::new(root) && d.starts_with(root)).any(|d| {
+                *skipped_dirs.entry(d.to_path_buf()).or_insert_with(|| {
+                    let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    name.starts_with('.') || dir_is_skipped(&name, d)
+                })
+            })
+        };
+
         // Drop what is gone. A missing root (say, an unplugged drive) keeps its entries.
         let absent: Vec<&String> = roots.iter().filter(|r| !Path::new(r).exists()).collect();
         for (path, (id, _, _)) in &known {
@@ -405,7 +542,7 @@ impl Index {
             let kept_for_later = absent.iter().any(|r| file.starts_with(r));
             let orphan = !roots.iter().any(|r| file.starts_with(r));
             // What the rules now leave out is forgotten too; the files stay on disk.
-            let ruled_out = !include_code && (extract::is_code(file) || in_project(file));
+            let ruled_out = (!include_code && (extract::is_code(file) || in_project(file))) || in_skipped_dir(file);
             if !kept_for_later && (orphan || ruled_out || matches!(file.try_exists(), Ok(false))) {
                 self.delete(*id)?;
                 report.removed += 1;
@@ -435,7 +572,11 @@ impl Index {
                     }
                 }
             };
-            self.store(&item, &data, failed, hash.as_deref())?;
+            if let Err(e) = self.store(&item, &data, failed, hash.as_deref()) {
+                report.failed += 1;
+                report.problem.get_or_insert_with(|| format!("Could not save {}: {e}", item.path));
+                continue;
+            }
             match (failed, item.old) {
                 (true, _) => report.failed += 1,
                 (false, Some(_)) => report.updated += 1,
@@ -552,12 +693,13 @@ impl Index {
         }
         let any = query.any || scope.mode == Mode::Any;
         let exact: Vec<Vec<String>> = query.words.iter().map(|w| vec![w.clone()]).collect();
-        let mut hits = self.matching(&query, scope, &exact, any, limit)?;
+        let none = HashSet::new();
+        let mut hits = self.matching(&query, scope, &exact, any, &none, limit)?;
 
         if scope.partial && !any && query.words.len() > 1 {
             let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
             let mut some: Vec<Hit> = self
-                .matching(&query, scope, &exact, true, limit)?
+                .matching(&query, scope, &exact, true, &none, limit)?
                 .into_iter()
                 .filter(|h| !seen.contains(&h.id))
                 .collect();
@@ -572,15 +714,25 @@ impl Index {
         }
 
         let mut choices = exact;
+        let mut sense: HashSet<String> = HashSet::new();
         for (word, options) in query.words.iter().zip(&mut choices) {
             options.extend(query::related(word));
             options.extend(self.near(word)?);
+            if let Some(meaning) = &self.meaning {
+                // A failure here only means no meaning matches; the search itself still works.
+                for found in meaning.similar(&self.db, word).unwrap_or_default() {
+                    if !options.contains(&found) {
+                        sense.insert(found.clone());
+                        options.push(found);
+                    }
+                }
+            }
         }
         if choices.iter().all(|c| c.len() == 1) {
             return Ok(hits);
         }
         let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
-        for hit in self.matching(&query, scope, &choices, any, limit)? {
+        for hit in self.matching(&query, scope, &choices, any, &sense, limit)? {
             if hits.len() < limit && !seen.contains(&hit.id) && hit.via.is_some() {
                 hits.push(hit);
             }
@@ -638,6 +790,7 @@ impl Index {
         scope: &Scope,
         choices: &[Vec<String>],
         any: bool,
+        sense: &HashSet<String>,
         limit: usize,
     ) -> Result<Vec<Hit>> {
         let (mut clauses, mut args) = filters(query, scope);
@@ -733,6 +886,7 @@ impl Index {
                 modified: row.get::<_, i64>(3)? / 1_000_000_000,
                 similar: 0,
                 score: None,
+                sense: via.iter().any(|v| sense.contains(v)),
                 counts,
                 matched,
                 total,
@@ -888,7 +1042,12 @@ fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {
 
 fn is_skipped(entry: &DirEntry) -> bool {
     let name = entry.file_name().to_string_lossy();
-    name.starts_with('.') || (entry.file_type().is_dir() && SKIPPED_DIRS.contains(&name.as_ref()))
+    name.starts_with('.') || (entry.file_type().is_dir() && dir_is_skipped(&name, entry.path()))
+}
+
+/// Build folders, installed libraries and Python virtual environments (whatever they are called).
+fn dir_is_skipped(name: &str, path: &Path) -> bool {
+    SKIPPED_DIRS.contains(&name) || path.join("pyvenv.cfg").is_file()
 }
 
 /// The index holds the text of the user's files, so keep it readable by them only.

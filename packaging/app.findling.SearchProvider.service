@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=app.findling.SearchProvider
+Exec=/usr/bin/findling-app --search-provider

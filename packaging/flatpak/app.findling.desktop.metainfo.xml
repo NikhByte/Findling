@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.findling.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Findling</name>
+  <summary>Search your screenshots, PDFs and documents by the words inside them</summary>
+  <description>
+    <p>Findling reads the text in your screenshots, PDFs and documents on your own computer and lets you search it instantly. Nothing leaves your computer.</p>
+  </description>
+  <launchable type="desktop-id">Findling.desktop</launchable>
+  <url type="homepage">https://github.com/NikhByte/Findling</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.5.0" date="2026-12-01"/>
+  </releases>
+</component>

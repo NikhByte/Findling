@@ -5,19 +5,20 @@ and screenshots on your own computer, and nothing is sent anywhere.
 
 ![Searching "timeout" finds the words inside a screenshot and in a text note; the match is boxed on the image](docs/media/search-screenshot.png)
 
-Version 0.4.0 (see [PLAN.md](PLAN.md)). Linux only for now.
+Version 0.5.0, in development (see [PLAN.md](PLAN.md)). Linux only for now.
 
 ## What it does
 
 - Add folders or single files, by button or by dropping them on the window
-- Reads Markdown, text, HTML, JSON, CSV, PDF (scanned pages too) and images, including the text
-  inside screenshots
+- Reads Markdown, text, HTML, JSON, CSV, PDF (scanned pages too), Word, Excel, PowerPoint, OpenDocument and
+  EPUB files, and images, including the text inside screenshots
 - Search as you type, with partial words; every word has to match
 - Matches are highlighted in the preview. On images and scanned pages the match is boxed
 - Open the file or its folder, copy its text
 - Click or drag on an image to copy just those lines
 - Filters: `type:pdf`, `type:image`, `type:text`, `in:folder`, `date:week`, `before:2026-03`, `after:aug`
 - With few exact matches, typos, misread characters and related words are tried, and labelled
+- Optional meaning search: a small model on your computer lets `kettle` also find a file that says `teapot`. Each word you type still has to be found, by spelling or by meaning, and results found by meaning are labelled
 - Save searches you use often
 - Sidebar with every indexed folder, file counts and one-click narrowing; leave any subfolder out
 - List or thumbnail grid; sort by best match, date or name
@@ -31,7 +32,15 @@ Version 0.4.0 (see [PLAN.md](PLAN.md)). Linux only for now.
 - Filters menu: date, type, size, pages, contains (link, email, key, QR), folder
 - Near-identical screenshots are folded into one result; "≈ Group" turns it off
 - Trash has an Undo; "With source" copies text followed by the file name and page
-- New and changed files are picked up within about 20 seconds while the app is open
+- New and changed files are picked up within moments while the app is open
+- Home band before you type: collections (receipts, tickets, chats, documents, screenshots) and a timeline by month
+- Search box suggests words from your own files (Tab completes) and remembers recent searches
+- Ctrl or Shift click picks several results to copy paths, open or trash together; Space is a quick look
+- "Found in this file" lists links, emails, amounts, dates and order numbers, each with Copy
+- Results can be dragged out into a file manager or another app
+- Quick-open window: `findling-app --quick` shows a small search window, Enter opens the file
+- Press Super and type: results appear in the GNOME overview (installed with the `.deb`)
+- Also reads Word, Excel, PowerPoint, OpenDocument, EPUB and `.eml` email files
 
 ![Searching "4,800" finds the amount on a scanned invoice PDF and boxes it on the page](docs/media/search-scanned-pdf.png)
 
@@ -46,7 +55,7 @@ https://github.com/user-attachments/assets/06a9712d-864e-45d0-b1af-bd9a50aacd99
 Download the `.deb` from the [releases page](https://github.com/NikhByte/Findling/releases), then:
 
 ```bash
-sudo apt install ./Findling_0.4.0_amd64.deb
+sudo apt install ./Findling_<version>_amd64.deb
 ```
 
 It includes the text recognition models and pulls in `poppler-utils`.
@@ -65,14 +74,29 @@ Press the shortcut you bind (see below), type, and use the arrow keys to move th
 | Esc | Clear the search, then close the window |
 
 Bind `findling-app` to a key in your desktop's keyboard settings. Running it while the window is
-in front minimizes it.
+in front minimizes it. Bind `findling-app --quick` to a second key for the small quick-open window.
+
+| In the quick-open window | Does |
+|---|---|
+| Up, Down | Move through results |
+| Enter, Ctrl+Enter | Open the file, show its folder |
+| Alt+Enter | Open the full window |
+| Esc | Hide |
+
+| In the main window | Does |
+|---|---|
+| Ctrl or Shift click | Pick several results |
+| Ctrl+A (empty search box) | Pick all shown |
+| Space (empty search box), Ctrl+Space | Quick look at the selected file |
+| Tab | Complete the word being typed |
+| Ctrl+, | Settings |
 
 ## How it works
 
 Findling reads each file's text: plain text directly, PDFs through `pdftotext`, and scanned pages
 and images through text recognition models (PaddleOCR, as ONNX files) that run on your computer.
 The text goes into a SQLite database using FTS5 with the trigram tokenizer, which is what makes
-partial words work. Watched folders are checked again every 20 seconds.
+partial words work. Watched folders are followed as files change, with a slower full check as a safety net.
 
 The app has no network code. The text recognition models ship inside the installer, and the only
 download is `scripts/get-models.sh`, which you run when building the package.
@@ -107,11 +131,23 @@ cargo build --release -p findling-app --features custom-protocol
 # optional: fetch the text recognition models and build the .deb
 scripts/get-models.sh
 cargo install tauri-cli --version "^2" --locked
-cargo tauri build --config src-tauri/tauri.package.json
+cargo tauri build --config src-tauri/tauri.package.json                      # .deb
+cargo tauri build --config src-tauri/tauri.package.json --bundles appimage   # AppImage
 ```
+
+The AppImage runs anywhere but cannot register the GNOME overview search provider, which needs files in
+`/usr/share`. Use the `.deb` for that.
 
 When running a plain build, put `det.onnx`, `rec.onnx` and `dict.txt` in
 `~/.local/share/findling/models/`.
+
+For meaning search, `scripts/get-models.sh` also fetches an English text model into a `meaning` folder next to those
+files (`model.onnx` and `tokenizer.json`). Without it the app searches by spelling only, and Settings says so.
+
+For picture search (typing `red car` to find photos with no text), the same script fetches a CLIP model into a
+`pictures` folder (`vision.onnx`, `text.onnx`, `tokenizer.json`). Pictures are looked at in the background after
+everything else, and results that look like your words are added after the text matches. Without the model, pictures are
+found by their text only.
 
 ## Tests
 
