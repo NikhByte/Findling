@@ -83,6 +83,33 @@ pub fn free_space(path: &std::path::Path) -> Option<u64> {
     }
 }
 
+/// Memory this program holds right now, in megabytes. Zero where it cannot be told.
+pub fn memory_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let pages = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1).and_then(|n| n.parse::<u64>().ok()))
+            .unwrap_or(0);
+        // SAFETY: sysconf only reads a system constant.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        pages * page / 1_048_576
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Asks the allocator to hand memory it no longer uses back to the system.
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns free memory; it does not touch memory in use.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// True while a laptop battery is being drained.
 pub fn on_battery() -> bool {
     #[cfg(target_os = "linux")]

@@ -52,7 +52,7 @@ export interface Folder {
   has_children: boolean;
 }
 
-export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number; shrinking: boolean };
+export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number; shrinking: boolean; memory_mb: number; memory_resets: number };
 
 export interface Overview {
   roots: string[];

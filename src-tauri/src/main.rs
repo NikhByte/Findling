@@ -632,7 +632,7 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
     let (vectors, waiting) = index.meaning_progress().map_err(fail)?;
     Ok(format!(
         "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}, skipped as too slow {}\n\
-         Index size: {} bytes\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
+         Index size: {} bytes\nMemory in use: {} MB, reading restarted for memory {} times\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
          Text in pictures: {}, photos read: {}, camera photos left unread {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
         app.package_info().version,
         system,
@@ -640,6 +640,8 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
         index.roots().map_err(fail)?.len(),
         counts.all, counts.image, counts.pdf, counts.text, counts.failed, counts.slow,
         std::fs::metadata(&db).map_or(0, |m| m.len()),
+        status.memory_mb,
+        status.memory_resets,
         if status.paused && status.user_paused { "paused by the user" } else if status.paused { "paused on battery" } else if status.indexing { "in progress" } else { "idle" },
         setting("speed"),
         setting("pause_on_battery"),

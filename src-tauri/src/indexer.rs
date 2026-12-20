@@ -43,6 +43,10 @@ pub struct Status {
     pub slow_skipped: usize,
     /// The index is being made smaller, so reading is on hold until that is done.
     pub shrinking: bool,
+    /// Memory the program holds, in megabytes.
+    pub memory_mb: u64,
+    /// How often reading was restarted fresh because memory grew past the limit.
+    pub memory_resets: usize,
     /// Seconds left at the recent pace, once there is a pace to go by.
     pub eta: Option<u64>,
     /// The meaning model is installed and loaded.
@@ -58,6 +62,15 @@ pub struct Status {
 /// Search by meaning ("kettle" finds "teapot") is switched off in this version. The code stays so it can come
 /// back once its results are good enough.
 pub const MEANING_ENABLED: bool = false;
+
+/// Reading is restarted with a fresh text recognition engine when the program holds more memory than this, in
+/// megabytes. The engine keeps buffers sized for the biggest pictures it has seen, and they only go away with it.
+/// `FINDLING_MEMORY_MB` changes it for trials.
+const MEMORY_LIMIT_MB: u64 = 1200;
+
+fn memory_limit() -> u64 {
+    std::env::var("FINDLING_MEMORY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(MEMORY_LIMIT_MB)
+}
 
 /// Set while the index is being made smaller: nothing else may write to it.
 static MAINTENANCE: AtomicBool = AtomicBool::new(false);
@@ -136,15 +149,21 @@ impl Indexer {
             let mut watcher: Option<RecommendedWatcher> = None;
             // Recognition threads inherit this, so the desktop stays responsive.
             crate::platform::lower_priority();
-            let engine = ocr::models_dir().and_then(|dir| {
-                // Models put in the user's data folder win over the packaged ones.
-                match bundled {
-                    Some(packaged) if !dir.join("det.onnx").is_file() => ocr::Ocr::load(&packaged),
-                    _ => ocr::Ocr::load(&dir),
-                }
-            });
+            let load_engine = move || {
+                ocr::models_dir().and_then(|dir| {
+                    // Models put in the user's data folder win over the packaged ones.
+                    match &bundled {
+                        Some(packaged) if !dir.join("det.onnx").is_file() => ocr::Ocr::load(packaged),
+                        _ => ocr::Ocr::load(&dir),
+                    }
+                })
+            };
+            let engine = load_engine();
             let missing = engine.as_ref().err().map(|e| format!("Images are skipped: {e}"));
-            let engine = engine.ok().map(Arc::new);
+            let mut engine = engine.ok().map(Arc::new);
+            // Raised when a fresh engine alone already needs more than the limit, so it is not restarted for nothing.
+            let mut limit = memory_limit();
+            let memory_full = Arc::new(AtomicBool::new(false));
             // The meaning model is optional. Without it, search works by spelling alone.
             let meaning_dirs = [ocr::models_dir().ok().map(|d| d.join("meaning")), bundled_meaning];
             if let (true, Some(model)) = (MEANING_ENABLED, meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok())) {
@@ -213,6 +232,14 @@ impl Indexer {
                         last = Instant::now();
                         *worker.phase.lock().unwrap() = Some(last);
                         let mut status = worker.status.lock().unwrap();
+                        // Too much memory held: stop here, start the engine afresh, and carry on.
+                        if crate::platform::memory_mb() > limit && engine.is_some() {
+                            crate::platform::release_memory();
+                            if crate::platform::memory_mb() > limit {
+                                memory_full.store(true, Ordering::SeqCst);
+                                return false;
+                            }
+                        }
                         status.state = "reading".into();
                         status.slow_skipped = slow_before + slow;
                         status.indexing = true;
@@ -281,6 +308,17 @@ impl Indexer {
                     status.state = if status.paused { "paused" } else { "idle" }.into();
                 }
                 *worker.phase.lock().unwrap() = None;
+                if memory_full.swap(false, Ordering::SeqCst) {
+                    drop(engine.take());
+                    crate::platform::release_memory();
+                    engine = load_engine().ok().map(Arc::new);
+                    let now = crate::platform::memory_mb();
+                    if now > limit * 2 / 3 {
+                        limit = now + 700;
+                    }
+                    worker.status.lock().unwrap().memory_resets += 1;
+                    continue;
+                }
                 // Watch the folders so a new file is read within moments, not at the next look.
                 let watching = watcher_for(&wake_again, &mut watcher);
                 let wait = if watching { RESCAN_WATCHED } else { RESCAN };
@@ -338,6 +376,7 @@ impl Indexer {
         status.secs = started.map_or(0, |t| t.elapsed().as_secs());
         status.finishing = status.paused && started.is_some();
         status.shrinking = MAINTENANCE.load(Ordering::SeqCst);
+        status.memory_mb = crate::platform::memory_mb();
         if status.paused && !status.finishing {
             status.state = "paused".into();
         }

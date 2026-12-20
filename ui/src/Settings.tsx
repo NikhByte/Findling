@@ -222,6 +222,10 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
         </Section>
 
         <Section title="Diagnostics">
+          <p>
+            Memory in use right now: {overview.status.memory_mb.toLocaleString()} MB.
+            {overview.status.memory_resets > 0 && ` Reading was restarted ${overview.status.memory_resets} ${overview.status.memory_resets === 1 ? 'time' : 'times'} to give memory back.`}
+          </p>
           <p className="text-(--dim)">If something is wrong, this copies a short report to paste into a bug report: versions, counts and settings. It has no file names and no file contents, and nothing is sent anywhere.</p>
           <div className="flex flex-wrap gap-2">
             <button className="button" onClick={() => invoke<string>('diagnostics').then((t) => navigator.clipboard.writeText(t)).then(() => setDiagnosed(true)).catch(() => {})}>
