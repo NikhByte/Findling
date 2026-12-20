@@ -196,6 +196,13 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(dirs::data_dir().context("no data directory on this system")?.join("findling"))
 }
 
+/// One setting, read without taking part in the writers' queue: a reader never waits for, or blocks, a scan that is saving files.
+pub fn read_setting(path: &Path, key: &str) -> Result<Option<String>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+}
+
 /// `FINDLING_DB` points at a throwaway index for trials.
 pub fn default_db_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("FINDLING_DB") {
@@ -218,7 +225,7 @@ impl Index {
             create_private_dir(dir)?;
         }
         let db = Connection::open(path)?;
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS roots (path TEXT PRIMARY KEY);

@@ -46,12 +46,9 @@ pub const MEANING_ENABLED: bool = false;
 
 /// Paused by the user, or by the wish to keep reading to when the charger is in.
 fn is_paused() -> bool {
-    let setting = |index: &Index, key: &str| index.setting(key).map(|v| v.as_deref() == Some("true"));
+    let on = |db: &std::path::Path, key: &str| findling_core::read_setting(db, key).map(|v| v.as_deref() == Some("true"));
     default_db_path()
-        .and_then(|db| {
-            let index = Index::open(&db)?;
-            Ok(setting(&index, "paused")? || (setting(&index, "pause_on_battery")? && crate::platform::on_battery()))
-        })
+        .and_then(|db| Ok(on(&db, "paused")? || (on(&db, "pause_on_battery")? && crate::platform::on_battery())))
         .unwrap_or(false)
 }
 
@@ -89,7 +86,7 @@ impl Indexer {
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let battery = default_db_path()
-                    .and_then(|db| Index::open(&db)?.setting("pause_on_battery"))
+                    .and_then(|db| findling_core::read_setting(&db, "pause_on_battery"))
                     .map(|v| v.as_deref() == Some("true"))
                     .unwrap_or(false)
                     && crate::platform::on_battery();
@@ -165,6 +162,9 @@ impl Indexer {
                                 std::thread::sleep(took.mul_f64(rest).min(Duration::from_secs(3)));
                             }
                         }
+                        // A short breather even in Fast, so a click in the window (Resume, Scan now, a setting)
+                        // can take its turn to save instead of waiting behind a long run of files.
+                        std::thread::sleep(Duration::from_millis(15));
                         last = Instant::now();
                         let mut status = worker.status.lock().unwrap();
                         status.indexing = true;
