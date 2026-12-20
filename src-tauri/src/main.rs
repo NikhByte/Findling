@@ -349,12 +349,7 @@ async fn rescan(reread: bool, clear: bool, indexer: State<'_, Indexer>) -> Reply
 async fn thumbnail(id: i64) -> Reply<String> {
     let file = open_index()?.file(id).map_err(fail)?;
     let picture = match file.kind {
-        Kind::Image => image::ImageReader::open(&file.path)
-            .map_err(fail)?
-            .with_guessed_format()
-            .map_err(fail)?
-            .decode()
-            .map_err(fail)?,
+        Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, 1, 50).map_err(fail)?,
         Kind::Text => return Err("text files have no picture".into()),
     };
@@ -401,12 +396,7 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
         })
         .ok_or("nothing to show")?;
     let picture = match file.kind {
-        Kind::Image => image::ImageReader::open(&file.path)
-            .map_err(fail)?
-            .with_guessed_format()
-            .map_err(fail)?
-            .decode()
-            .map_err(fail)?,
+        Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, page, 100).map_err(fail)?,
         Kind::Text => return Err("text files have no picture".into()),
     };
@@ -471,18 +461,27 @@ async fn copy_files(ids: Vec<i64>, app: tauri::AppHandle) -> Reply<usize> {
 async fn copy_image(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
     let file = open_index()?.file(id).map_err(fail)?;
     let picture = match file.kind {
-        Kind::Image => image::ImageReader::open(&file.path)
-            .map_err(fail)?
-            .with_guessed_format()
-            .map_err(fail)?
-            .decode()
-            .map_err(fail)?,
+        Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, page.max(1), 150).map_err(fail)?,
         Kind::Text => return Err("text files have no picture".into()),
     };
     let rgba = picture.into_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     platform::copy_image(&app, rgba.into_raw(), width, height)
+}
+
+/// Opens a picture by what is inside it. An empty file, or one still being written, gets a plain explanation
+/// instead of the decoder's own words.
+fn read_picture(path: &Path) -> Reply<image::DynamicImage> {
+    if std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
+        return Err("This picture is an empty file, so there is nothing to show.".into());
+    }
+    image::ImageReader::open(path)
+        .map_err(fail)?
+        .with_guessed_format()
+        .map_err(fail)?
+        .decode()
+        .map_err(|_| "Findling could not read this picture. It may be damaged, or still being saved.".to_owned())
 }
 
 /// Moves an indexed file to the desktop's trash, from where it can be restored.
