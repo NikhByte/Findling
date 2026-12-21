@@ -14,14 +14,14 @@ fn main() -> Result<()> {
             for path in paths {
                 index.add_root(Path::new(path))?;
             }
-            let engine = ocr::Ocr::load(&ocr::models_dir()?);
+            let engine = ocr::Ocr::load(&ocr::models_dir()?).map(std::sync::Arc::new);
             if let Err(e) = &engine {
                 eprintln!("images and scans are skipped: {e}");
             }
-            let r = index.refresh(engine.ok().as_ref(), &mut |_, _, _| true)?;
+            let r = index.refresh(engine.ok().as_ref(), &mut |_, _, _, _| true)?;
             println!(
-                "{} added, {} updated, {} unchanged, {} removed, {} unreadable",
-                r.added, r.updated, r.unchanged, r.removed, r.failed
+                "{} added, {} updated, {} unchanged, {} removed, {} unreadable, {} skipped as too slow",
+                r.added, r.updated, r.unchanged, r.removed, r.failed, r.slow
             );
         }
         Some((cmd, words)) if cmd == "search" && !words.is_empty() => {

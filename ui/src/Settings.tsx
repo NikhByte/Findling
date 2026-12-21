@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useState, type ReactNode } from 'react';
-import { bytes, tilde, type Overview } from './api';
+import { bytes, slowNote, tilde, type Overview } from './api';
 
 interface Props {
   overview: Overview;
@@ -49,6 +49,13 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
   const [confirmClear, setConfirmClear] = useState(false);
   const [diagnosed, setDiagnosed] = useState(false);
   const [unreadable, setUnreadable] = useState<string[] | null>(null);
+  const [shrink, setShrink] = useState<{ state: 'idle' | 'working' | 'done' | 'failed'; text?: string }>({ state: 'idle' });
+  const shrinkIndex = () => {
+    setShrink({ state: 'working' });
+    invoke<{ before: number; after: number }>('shrink_index')
+      .then((r) => setShrink({ state: 'done', text: `Done: ${bytes(r.before)} is now ${bytes(r.after)}.` }))
+      .catch((e) => setShrink({ state: 'failed', text: String(e) }));
+  };
   const { settings, roots, excluded } = overview;
   const theme = settings.theme ?? 'system';
 
@@ -101,21 +108,20 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           )}
         </Section>
 
-        <Section title="Search by meaning">
-          <Toggle
-            label="Also find words that mean the same"
-            hint="Searching for kettle can also find a file that says teapot. A small model runs on this computer; nothing is sent anywhere. Every word you type still has to be found, by spelling or by meaning."
-            on={settings.meaning !== 'off'}
-            onChange={(on) => onSetting('meaning', on ? 'on' : 'off')}
-          />
-          {!overview.status.meaning_ready ? (
-            <p className="text-(--dim)">The meaning model is not installed, so only spelling is used. See the README for how to add it.</p>
-          ) : settings.meaning === 'off' ? null : overview.status.meaning_waiting > 0 ? (
-            <p className="text-(--dim)">Learning your words: {overview.status.meaning_done.toLocaleString()} done, {overview.status.meaning_waiting.toLocaleString()} to go. Search works meanwhile and gets better as this finishes.</p>
-          ) : (
-            <p className="text-(--dim)">Ready: {overview.status.meaning_done.toLocaleString()} words understood.</p>
-          )}
+        <Section title="Text in pictures">
+          <div className="flex gap-2">
+            {[['screenshots', 'Screenshots only'], ['all', 'All pictures']].map(([id, label]) => (
+              <button key={id} className={`button ${(settings.photos ?? 'screenshots') === id ? 'primary' : ''}`} onClick={() => onSetting('photos', id)}>{label}</button>
+            ))}
+          </div>
+          <p className="text-(--dim)">
+            Reading the words in a picture takes a few seconds each, so a phone folder with tens of thousands of photos takes hours.
+            Screenshots only reads pictures named like a screenshot, and PNG, WebP, BMP and TIFF files. Camera photos (JPEG) wait until you choose All pictures.
+            {settings.photos !== 'all' && overview.skipped_photos > 0 && ` ${overview.skipped_photos.toLocaleString()} ${overview.skipped_photos === 1 ? 'photo is' : 'photos are'} not being read. They stay on disk; nothing is deleted.`}
+          </p>
         </Section>
+
+        {/* Search by meaning is parked for a later version (see MEANING_ENABLED in the indexer). */}
 
         <Section title="Search pictures by what they show">
           <Toggle
@@ -182,11 +188,20 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           <p>
             {overview.counts.all} files · {bytes(overview.index_bytes)} in <span className="selectable">{tilde(overview.data_dir)}</span>
             {overview.counts.failed > 0 && ` · ${overview.counts.failed} could not be read`}
+            {slowNote(overview.counts.slow)}
           </p>
           <div className="flex flex-wrap gap-2">
             <button className="button" onClick={() => onRescan(false, false)}>Look for changes now</button>
             <button className="button" onClick={() => onRescan(true, false)}>Read everything again</button>
             <button className="button" onClick={onOpenData}>Open data folder</button>
+            <button
+              className="button"
+              disabled={shrink.state === 'working'}
+              title="Joins the search index into one piece and gives unused space back to the disk. Reading waits meanwhile."
+              onClick={shrinkIndex}
+            >
+              {shrink.state === 'working' ? 'Shrinking…' : 'Shrink the index'}
+            </button>
             <button
               className="button"
               onClick={() => {
@@ -198,18 +213,27 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
               {confirmClear ? 'Click again to rebuild' : 'Rebuild index'}
             </button>
           </div>
-          <p className="text-(--dim)">None of these change your files. Findling {version}.</p>
+          {shrink.state === 'working' && <p className="text-(--accent)">Making the index smaller. This can take several minutes. Searching may be a little slower meanwhile; reading waits and then carries on by itself.</p>}
+          {shrink.text && <p className={shrink.state === 'failed' ? 'text-(--accent)' : ''}>{shrink.text}</p>}
+          <p className="text-(--dim)">
+            None of these change your files. Shrink the index is safe to run any time: it checks the index first and needs free disk space about the size of the index.
+            {overview.index_free_bytes > 50 * 1024 * 1024 && ` About ${bytes(overview.index_free_bytes)} inside the file is unused.`} Findling {version}.
+          </p>
         </Section>
 
         <Section title="Diagnostics">
+          <p>
+            Memory in use right now: {overview.status.memory_mb.toLocaleString()} MB.
+            {overview.status.memory_resets > 0 && ` Reading was restarted ${overview.status.memory_resets} ${overview.status.memory_resets === 1 ? 'time' : 'times'} to give memory back.`}
+          </p>
           <p className="text-(--dim)">If something is wrong, this copies a short report to paste into a bug report: versions, counts and settings. It has no file names and no file contents, and nothing is sent anywhere.</p>
           <div className="flex flex-wrap gap-2">
             <button className="button" onClick={() => invoke<string>('diagnostics').then((t) => navigator.clipboard.writeText(t)).then(() => setDiagnosed(true)).catch(() => {})}>
               {diagnosed ? 'Copied' : 'Copy diagnostics'}
             </button>
-            {overview.counts.failed > 0 && (
+            {overview.counts.failed + overview.counts.slow > 0 && (
               <button className="button" onClick={() => (unreadable ? setUnreadable(null) : invoke<string[]>('unreadable').then(setUnreadable).catch(() => {}))}>
-                {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed} unreadable files`}
+                {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed + overview.counts.slow} unreadable files`}
               </button>
             )}
           </div>
@@ -224,7 +248,6 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           <p>Everything stays on this computer. Findling has no network code: it does not look anything up, send anything, or check for updates. Your files are only ever read, never changed.</p>
           <p className="text-(--dim)">
             Text in pictures and scans: {overview.status.problem?.startsWith('Images are skipped') ? 'model not installed, so pictures are skipped' : 'ready'}.
-            {' '}Search by meaning: {overview.status.meaning_ready ? 'model installed' : 'model not installed, spelling only'}.
           </p>
         </Section>
       </div>

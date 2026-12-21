@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
-import { bytes, fileName, folderName, shortDate, type Preview } from './api';
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
+import { bytes, fileName, folderName, fades, shortDate, type Preview } from './api';
 import { Details } from './Details';
 import { Highlight } from './Highlight';
 import { Menu, MenuItem } from './Menu';
@@ -21,9 +21,11 @@ interface Props {
   onCopyImage: () => void;
   onTrash: () => void;
   onBack?: () => void;
+  /** Which result this is among the shown ones, and a way to step to the previous or next. */
+  result?: { at: number; of: number; step: (by: number) => void };
 }
 
-export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, onCopy, onCopySource, copied, onCopyPath, onCopyImage, onTrash, onBack }: Props) {
+export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, onCopy, onCopySource, copied, onCopyPath, onCopyImage, onTrash, onBack, result }: Props) {
   // 'width' and 'height' fit the picture to the window; a number is a percentage of its real size.
   // Only Width or Height is remembered. A zoom level applies to the picture it was set on, so the
   // next picture always opens fitted and never inherits a tiny or huge size.
@@ -100,6 +102,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  const markFades = fades(preview.marks);
   const firstLine = preview.lines.find((l) => words.some((w) => l.text.toLowerCase().includes(w)))?.number;
 
   return (
@@ -125,11 +128,18 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
           <button className={`button ${strip === 'on' ? 'primary' : ''}`} aria-pressed={strip === 'on'} onClick={() => setStrip(strip === 'on' ? 'off' : 'on')}>Pages</button>
         )}
         {onBack && <button className="button" onClick={onBack}>‹ Grid</button>}
-        {preview.marks.length > 1 && (
-          <div className="flex items-center gap-1.5 text-xs text-(--dim)">
-            <button className="button" aria-label="Previous match" onClick={() => step(-1)}>↑</button>
+        {result && result.of > 1 && (
+          <div className="flex items-center gap-1.5 text-xs text-(--dim)" title="Left and Right arrow keys do the same">
+            <button className="button" aria-label="Previous result" disabled={result.at <= 0} onClick={() => result.step(-1)}>‹</button>
+            <span className="whitespace-nowrap">result {result.at + 1} / {result.of}</span>
+            <button className="button" aria-label="Next result" disabled={result.at >= result.of - 1} onClick={() => result.step(1)}>›</button>
+          </div>
+        )}
+        {preview.marks.length > 0 && (
+          <div className="flex items-center gap-1.5 text-xs text-(--dim)" title="Jump between the places in this file where your words are found. F3 and Shift+F3 do the same.">
+            <button className="button" aria-label="Previous match in this file" disabled={preview.marks.length < 2} onClick={() => step(-1)}>↑</button>
             <span className="whitespace-nowrap">match {matchAt + 1} / {preview.marks.length}</span>
-            <button className="button" aria-label="Next match" title="Next match (F3)" onClick={() => step(1)}>↓</button>
+            <button className="button" aria-label="Next match in this file" disabled={preview.marks.length < 2} onClick={() => step(1)}>↓</button>
           </div>
         )}
         {preview.image && (
@@ -217,7 +227,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
                 ref={(el) => { marks.current[i] = el; if (i === 0) first.current = el; }}
                 data-t={m.term % 5}
                 className={`hit-box ${i === matchAt ? 'current' : ''}`}
-                style={{ left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, height: `${m.h * 100}%` }}
+                style={{ left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, height: `${m.h * 100}%`, '--fade': markFades[i] } as CSSProperties}
               />
             ))}
             {picked.map((i) => {

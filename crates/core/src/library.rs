@@ -27,6 +27,8 @@ pub struct Counts {
     pub pdf: usize,
     pub text: usize,
     pub failed: usize,
+    /// Skipped because reading them took too long.
+    pub slow: usize,
 }
 
 impl Index {
@@ -35,7 +37,7 @@ impl Index {
         let mut statement = self.db.prepare("SELECT kind, failed, count(*) FROM files GROUP BY kind, failed")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let (kind, failed, n): (String, bool, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let (kind, failed, n): (String, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
             let n = n as usize;
             counts.all += n;
             match kind.as_str() {
@@ -43,8 +45,10 @@ impl Index {
                 "pdf" => counts.pdf += n,
                 _ => counts.text += n,
             }
-            if failed {
-                counts.failed += n;
+            match failed {
+                0 => {}
+                2 => counts.slow += n,
+                _ => counts.failed += n,
             }
         }
         Ok(counts)

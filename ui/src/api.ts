@@ -52,21 +52,25 @@ export interface Folder {
   has_children: boolean;
 }
 
+export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number; shrinking: boolean; memory_mb: number; memory_resets: number };
+
 export interface Overview {
   roots: string[];
   folders: Folder[];
   excluded: string[];
-  counts: { all: number; image: number; pdf: number; text: number; failed: number };
+  counts: { all: number; image: number; pdf: number; text: number; failed: number; slow: number };
   suggestions: string[];
   saved: string[];
-  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string };
-  status: { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number };
+  settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string; photos?: string };
+  status: Status;
   autostart: boolean;
   index_bytes: number;
+  index_free_bytes: number;
   data_dir: string;
   program: string;
   skipped_code: number;
   skipped_projects: number;
+  skipped_photos: number;
 }
 
 export const fileName = (path: string) => path.split('/').pop() ?? path;
@@ -81,8 +85,39 @@ export const shortDate = (seconds: number) =>
 export const duration = (seconds: number) =>
   seconds < 90 ? 'under a minute' : seconds < 5400 ? `about ${Math.round(seconds / 60)} min` : `about ${Math.round(seconds / 3600)} h`;
 
+/** Why reading is not moving, in plain words. Empty when it is not paused. */
+export const pausedText = (s: Status) =>
+  s.shrinking
+    ? 'Making the index smaller. This can take several minutes; reading carries on by itself afterwards.'
+    : s.finishing
+    ? `Pausing once it has finished ${s.current} (${s.secs} s so far)`
+    : s.user_paused
+      ? 'Reading is paused by you. Press Resume to carry on.'
+      : s.on_battery
+        ? 'Reading is paused while on battery. Plug in, or turn off "Pause reading on battery" in Settings.'
+        : 'Reading is paused';
+
+export const slowNote = (n: number) => (n > 0 ? ` · ${n} skipped as too slow` : '');
+
 export const bytes = (n: number) =>
   n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+/** Drags several files at once: one uri per line, and the paths as plain text. */
+export const dragFiles = (e: DragEvent, paths: string[]) => {
+  const uri = (path: string) => 'file://' + path.split('/').map(encodeURIComponent).join('/');
+  e.dataTransfer.setData('text/uri-list', paths.map(uri).join('\r\n'));
+  e.dataTransfer.setData('text/plain', paths.join('\n'));
+  e.dataTransfer.effectAllowed = 'copy';
+  // A small label so it is clear that several files are being carried.
+  if (paths.length > 1) {
+    const badge = document.createElement('div');
+    badge.textContent = `${paths.length} files`;
+    badge.style.cssText = 'position:absolute;top:-1000px;padding:4px 10px;border-radius:999px;background:#e8590c;color:#fff;font:600 12px sans-serif';
+    document.body.appendChild(badge);
+    e.dataTransfer.setDragImage(badge, 10, 10);
+    window.setTimeout(() => badge.remove(), 0);
+  }
+};
 
 /** Lets a result be dragged out of the window into a file manager or another app. */
 export const dragFile = (e: DragEvent, path: string) => {
@@ -90,4 +125,14 @@ export const dragFile = (e: DragEvent, path: string) => {
   e.dataTransfer.setData('text/uri-list', uri);
   e.dataTransfer.setData('text/plain', path);
   e.dataTransfer.effectAllowed = 'copy';
+};
+
+/** How strongly to draw a match box: 1 for a word with a few matches, fading as it repeats in the file. */
+export const fadeFor = (count: number) => (count <= 5 ? 1 : count <= 15 ? 0.6 : count <= 40 ? 0.35 : 0.2);
+
+/** The fade of every mark, from how many marks its word has in the same picture. */
+export const fades = (marks: { term: number }[]) => {
+  const total = new Map<number, number>();
+  marks.forEach((m) => total.set(m.term, (total.get(m.term) ?? 0) + 1));
+  return marks.map((m) => fadeFor(total.get(m.term) ?? 1));
 };

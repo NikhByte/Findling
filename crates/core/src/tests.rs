@@ -11,7 +11,7 @@ fn setup() -> (tempfile::TempDir, PathBuf, Index) {
 }
 
 fn refresh(index: &mut Index) -> IndexReport {
-    index.refresh(None, &mut |_, _, _| true).unwrap()
+    index.refresh(None, &mut |_, _, _, _| true).unwrap()
 }
 
 fn names(index: &Index, query: &str) -> Vec<String> {
@@ -597,7 +597,7 @@ fn folders_inside_folders_do_not_stop_the_scan() {
 
     // A later scan must not fail on files it already knows, and must still see new ones.
     fs::write(shots.join("fresh.txt"), "pinecone fresh").unwrap();
-    let second = index.refresh(None, &mut |_, _, _| true).expect("a rescan with nested folders must not fail");
+    let second = index.refresh(None, &mut |_, _, _, _| true).expect("a rescan with nested folders must not fail");
     assert_eq!((second.added, second.unchanged, second.failed), (1, 3, 0));
     assert_eq!(names(&index, "pinecone").len(), 4);
 
@@ -662,4 +662,148 @@ fn skips_virtual_environments_and_forgets_ones_already_indexed() {
     refresh(&mut index);
     assert_eq!(names(&index, "kestrel"), ["app.py", "mine.py"]);
     assert!(old.exists());
+}
+
+#[test]
+fn a_renamed_or_deleted_file_follows_on_the_next_scan() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("before.txt"), "tangerine receipt").unwrap();
+    fs::write(docs.join("gone.txt"), "tangerine other").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "tangerine"), ["before.txt", "gone.txt"]);
+
+    fs::rename(docs.join("before.txt"), docs.join("after.txt")).unwrap();
+    fs::remove_file(docs.join("gone.txt")).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "tangerine"), ["after.txt"]);
+}
+
+#[test]
+fn a_scan_can_be_stopped_between_files() {
+    let (_tmp, docs, mut index) = setup();
+    for n in 0..5 {
+        fs::write(docs.join(format!("f{n}.txt")), format!("quince {n}")).unwrap();
+    }
+    // Stopping early (a pause, or the charger being unplugged) must leave a usable index, and a later scan finishes.
+    let mut seen = 0;
+    let _ = index.refresh(None, &mut |_, _, _, _| {
+        seen += 1;
+        seen < 2
+    });
+    refresh(&mut index);
+    assert_eq!(names(&index, "quince").len(), 5);
+}
+
+#[test]
+fn very_large_photos_are_shrunk_for_reading_but_screenshots_are_not() {
+    let photo = image::DynamicImage::new_rgb8(6000, 8000);
+    let small = extract::fit_for_reading(photo);
+    assert_eq!((small.width(), small.height()), (2400, 3200));
+    let phone_screenshot = image::DynamicImage::new_rgb8(1080, 2400);
+    assert_eq!(extract::fit_for_reading(phone_screenshot).width(), 1080);
+    let long_capture = image::DynamicImage::new_rgb8(1080, 20000);
+    assert_eq!(extract::fit_for_reading(long_capture).height(), 20000);
+    let desktop_4k = image::DynamicImage::new_rgb8(3840, 2160);
+    assert_eq!(extract::fit_for_reading(desktop_4k).width(), 3840);
+}
+
+#[test]
+fn a_file_that_takes_too_long_is_given_up_on_and_told_to_stop() {
+    let mut late = Vec::new();
+    // Quick work comes back as it is.
+    let quick = run_within(Duration::from_secs(5), &mut late, |_| 7).expect("quick work is not too slow");
+    assert_eq!(quick.unwrap(), 7);
+    assert!(late.is_empty());
+    // Work that panics is a failure, not a hang and not "too slow".
+    let broken = run_within(Duration::from_secs(5), &mut late, |_| -> i32 { panic!("bad file") });
+    assert!(matches!(broken, Some(Err(_))));
+    // Work that never ends on its own is walked away from, after being told to stop.
+    let started = Instant::now();
+    let slow = run_within(Duration::from_millis(200), &mut late, |cancel| {
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert!(slow.is_none(), "work past the limit must be reported as too slow");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(late.len(), 1);
+    // The abandoned thread notices the stop and ends, and the next file can then start.
+    wait_for_late(&mut late, Duration::from_secs(5));
+    assert!(late.is_empty(), "a stopped thread must be gone before the next file is read");
+}
+
+#[test]
+fn screenshots_are_told_from_camera_photos() {
+    let yes = ["Screenshot_20260101.jpg", "Screenshot from 2026-01-01 10-00-00.png", "Screen Shot 2020.jpeg", "scan.tiff", "chat.PNG", "a/b/export.webp"];
+    let no = ["IMG_1234.jpg", "IMG-20260101-WA0001.jpg", "PXL_20260101.JPG", "DSC00012.jpeg", "photo.heic", "20260101_101010.jpg"];
+    assert!(yes.iter().all(|n| extract::looks_like_screenshot(Path::new(n))), "screenshots and software-made pictures are read");
+    assert!(no.iter().all(|n| !extract::looks_like_screenshot(Path::new(n))), "camera photos wait for the all pictures choice");
+}
+
+#[test]
+fn camera_photos_are_left_unread_unless_asked_for() {
+    let (_tmp, docs, mut index) = setup();
+    for name in ["IMG_1.jpg", "IMG_2.jpg", "Screenshot_1.png"] {
+        fs::write(docs.join(name), "not really a picture").unwrap();
+    }
+    assert_eq!(refresh(&mut index).skipped_photos, 2, "by default only the screenshot is wanted");
+    index.set_setting("photos", "all").unwrap();
+    assert_eq!(refresh(&mut index).skipped_photos, 0, "all pictures means no photo is left out");
+}
+
+#[test]
+fn shrinking_the_index_keeps_every_file_searchable() {
+    let (_tmp, docs, mut index) = setup();
+    for n in 0..40 {
+        fs::write(docs.join(format!("note{n}.txt")), format!("rhubarb crumble number {n} ").repeat(200)).unwrap();
+    }
+    refresh(&mut index);
+    // Words with a meaning vector, which nothing uses while meaning search is off.
+    index.db.execute("INSERT INTO word_vecs (word, vec) VALUES ('rhubarb', x'00000000')", []).unwrap();
+    // Re-reading and removing leave pieces and free pages behind.
+    index.reread_all().unwrap();
+    refresh(&mut index);
+    for n in 0..30 {
+        fs::remove_file(docs.join(format!("note{n}.txt"))).unwrap();
+    }
+    refresh(&mut index);
+    let (before, _) = index.sizes().unwrap();
+    // Without room on the disk it refuses, and changes nothing.
+    assert!(index.shrink(true, Some(0)).unwrap_err().to_string().contains("free disk space"));
+    assert_eq!(index.db.query_row("SELECT count(*) FROM word_vecs", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    let report = index.shrink(true, None).unwrap();
+    assert_eq!(report.before, before);
+    assert!(report.after < report.before, "removed files and old pieces must give space back: {report:?}");
+    assert_eq!(report.meaning_removed, 1);
+    assert_eq!(names(&index, "rhubarb").len(), 10, "what is still there is still found");
+    assert_eq!(index.db.query_row("SELECT count(*) FROM word_vecs", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    // Shrinking twice in a row is harmless.
+    assert!(index.shrink(false, None).is_ok());
+}
+
+#[test]
+fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start() {
+    let (_tmp, docs, mut index) = setup();
+    let (slow, broken) = (docs.join("slow.txt"), docs.join("broken.txt"));
+    fs::write(&slow, "x").unwrap();
+    fs::write(&broken, "x").unwrap();
+    // Stored with the file's real time and size, as a scan would, so it counts as unchanged.
+    let item = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
+        Pending { path: path.to_str().unwrap().into(), kind: Kind::Text, mtime, size: meta.len() as i64, old: None }
+    };
+    index.store(&item(&slow), &extract::Extracted::default(), FAILED_SLOW, None).unwrap();
+    index.store(&item(&broken), &extract::Extracted::default(), FAILED_READ, None).unwrap();
+    let counts = index.counts().unwrap();
+    assert_eq!((counts.failed, counts.slow), (1, 1));
+    assert_eq!(index.failed_count().unwrap(), 2);
+    assert_eq!(index.slow_count().unwrap(), 1);
+    assert_eq!(index.slow_paths(10).unwrap(), vec![slow.to_str().unwrap().to_owned()]);
+    // Starting again gives the broken file another try, but not the slow one.
+    index.retry_failed().unwrap();
+    let report = refresh(&mut index);
+    assert_eq!(report.slow, 0);
+    assert_eq!(index.slow_count().unwrap(), 1, "a slow file stays skipped until it changes");
+    assert_eq!(index.counts().unwrap().failed, 0, "the broken file was read again, and this time it worked");
 }

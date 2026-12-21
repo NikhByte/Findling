@@ -26,6 +26,27 @@ pub struct Status {
     pub current: String,
     pub problem: Option<String>,
     pub paused: bool,
+    /// Reading is held back because the laptop is running on its battery.
+    pub on_battery: bool,
+    /// The pause switch is on, whatever the battery is doing.
+    pub user_paused: bool,
+    /// What is happening now: "looking" (walking the folders), "reading", "pictures" (learning what pictures show),
+    /// "paused" or "idle".
+    pub state: String,
+    /// Seconds spent on the current file, or on the current step when it is not a file.
+    pub secs: u64,
+    /// Paused, but still finishing the file that was already being read.
+    pub finishing: bool,
+    /// A file that takes longer than this many seconds is skipped.
+    pub limit_secs: u64,
+    /// Files skipped, now and in earlier runs, because reading them took too long.
+    pub slow_skipped: usize,
+    /// The index is being made smaller, so reading is on hold until that is done.
+    pub shrinking: bool,
+    /// Memory the program holds, in megabytes.
+    pub memory_mb: u64,
+    /// How often reading was restarted fresh because memory grew past the limit.
+    pub memory_resets: usize,
     /// Seconds left at the recent pace, once there is a pace to go by.
     pub eta: Option<u64>,
     /// The meaning model is installed and loaded.
@@ -38,14 +59,30 @@ pub struct Status {
     pub pictures_waiting: usize,
 }
 
-/// Paused by the user, or by the wish to keep reading to when the charger is in.
+/// Search by meaning ("kettle" finds "teapot") is switched off in this version. The code stays so it can come
+/// back once its results are good enough.
+pub const MEANING_ENABLED: bool = false;
+
+/// Reading is restarted with a fresh text recognition engine when the program holds more memory than this, in
+/// megabytes. The engine keeps buffers sized for the biggest pictures it has seen, and they only go away with it.
+/// `FINDLING_MEMORY_MB` changes it for trials.
+const MEMORY_LIMIT_MB: u64 = 1200;
+
+fn memory_limit() -> u64 {
+    std::env::var("FINDLING_MEMORY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(MEMORY_LIMIT_MB)
+}
+
+/// Set while the index is being made smaller: nothing else may write to it.
+static MAINTENANCE: AtomicBool = AtomicBool::new(false);
+
+/// Paused by the user, by the wish to keep reading to when the charger is in, or for work on the index itself.
 fn is_paused() -> bool {
-    let setting = |index: &Index, key: &str| index.setting(key).map(|v| v.as_deref() == Some("true"));
+    if MAINTENANCE.load(Ordering::SeqCst) {
+        return true;
+    }
+    let on = |db: &std::path::Path, key: &str| findling_core::read_setting(db, key).map(|v| v.as_deref() == Some("true"));
     default_db_path()
-        .and_then(|db| {
-            let index = Index::open(&db)?;
-            Ok(setting(&index, "paused")? || (setting(&index, "pause_on_battery")? && crate::platform::on_battery()))
-        })
+        .and_then(|db| Ok(on(&db, "paused")? || (on(&db, "pause_on_battery")? && crate::platform::on_battery())))
         .unwrap_or(false)
 }
 
@@ -53,6 +90,10 @@ fn is_paused() -> bool {
 pub struct Indexer {
     status: Arc<Mutex<Status>>,
     restart: Arc<AtomicBool>,
+    /// Set while reading should stop: paused, or on battery with that setting on. Checked between files.
+    hold: Arc<AtomicBool>,
+    /// When the current file or step began; empty when no pass is running.
+    phase: Arc<Mutex<Option<Instant>>>,
     wake: Sender<()>,
     meaning: Arc<OnceLock<Arc<Meaning>>>,
     clip: Arc<OnceLock<Arc<Clip>>>,
@@ -67,28 +108,65 @@ impl Indexer {
         let indexer = Self {
             status: Arc::default(),
             restart: Arc::default(),
+            hold: Arc::default(),
+            phase: Arc::default(),
             wake,
             meaning: Arc::default(),
             clip: Arc::default(),
         };
         let worker = indexer.clone();
         let wake_again = indexer.wake.clone();
+        // Looks at the pause switch and the power cable every few seconds, so unplugging stops a scan that
+        // is already running, and plugging in starts reading again without waiting for the next look.
+        {
+            let (watch, wake) = (indexer.clone(), indexer.wake.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let battery = default_db_path()
+                    .and_then(|db| findling_core::read_setting(&db, "pause_on_battery"))
+                    .map(|v| v.as_deref() == Some("true"))
+                    .unwrap_or(false)
+                    && crate::platform::on_battery();
+                let now = is_paused();
+                let user = default_db_path()
+                    .and_then(|db| findling_core::read_setting(&db, "paused"))
+                    .map(|v| v.as_deref() == Some("true"))
+                    .unwrap_or(false);
+                {
+                    let mut status = watch.status.lock().unwrap();
+                    status.on_battery = battery;
+                    status.user_paused = user;
+                }
+                if watch.hold.swap(now, Ordering::SeqCst) != now {
+                    watch.status.lock().unwrap().paused = now;
+                    if !now {
+                        let _ = wake.send(());
+                    }
+                }
+            });
+        }
         std::thread::spawn(move || {
             let mut watcher: Option<RecommendedWatcher> = None;
             // Recognition threads inherit this, so the desktop stays responsive.
             crate::platform::lower_priority();
-            let engine = ocr::models_dir().and_then(|dir| {
-                // Models put in the user's data folder win over the packaged ones.
-                match bundled {
-                    Some(packaged) if !dir.join("det.onnx").is_file() => ocr::Ocr::load(&packaged),
-                    _ => ocr::Ocr::load(&dir),
-                }
-            });
+            let load_engine = move || {
+                ocr::models_dir().and_then(|dir| {
+                    // Models put in the user's data folder win over the packaged ones.
+                    match &bundled {
+                        Some(packaged) if !dir.join("det.onnx").is_file() => ocr::Ocr::load(packaged),
+                        _ => ocr::Ocr::load(&dir),
+                    }
+                })
+            };
+            let engine = load_engine();
             let missing = engine.as_ref().err().map(|e| format!("Images are skipped: {e}"));
-            let engine = engine.ok();
+            let mut engine = engine.ok().map(Arc::new);
+            // Raised when a fresh engine alone already needs more than the limit, so it is not restarted for nothing.
+            let mut limit = memory_limit();
+            let memory_full = Arc::new(AtomicBool::new(false));
             // The meaning model is optional. Without it, search works by spelling alone.
             let meaning_dirs = [ocr::models_dir().ok().map(|d| d.join("meaning")), bundled_meaning];
-            if let Some(model) = meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok()) {
+            if let (true, Some(model)) = (MEANING_ENABLED, meaning_dirs.into_iter().flatten().find_map(|d| Meaning::load(&d).ok())) {
                 let _ = worker.meaning.set(Arc::new(model));
                 worker.status.lock().unwrap().meaning_ready = true;
             }
@@ -107,15 +185,28 @@ impl Indexer {
                         let mut status = worker.status.lock().unwrap();
                         status.indexing = false;
                         status.paused = true;
+                        status.state = "paused".into();
                     }
+                    *worker.phase.lock().unwrap() = None;
                     if matches!(woken.recv_timeout(RESCAN), Err(RecvTimeoutError::Disconnected)) {
                         break;
                     }
                     continue;
                 }
-                worker.status.lock().unwrap().paused = false;
+                {
+                    let mut status = worker.status.lock().unwrap();
+                    status.paused = false;
+                    status.state = "looking".into();
+                }
+                *worker.phase.lock().unwrap() = Some(Instant::now());
                 let result = default_db_path().and_then(|db| {
                     let mut index = Index::open(&db)?;
+                    let slow_before = index.slow_count()?;
+                    {
+                        let mut status = worker.status.lock().unwrap();
+                        status.limit_secs = index.read_limit().as_secs();
+                        status.slow_skipped = slow_before;
+                    }
                     // Gentle leaves half the time free, Fast uses all of it.
                     let rest = match index.setting("speed")?.as_deref() {
                         Some("gentle") => 1.0,
@@ -124,7 +215,7 @@ impl Indexer {
                     };
                     let mut last = Instant::now();
                     let mut recent: VecDeque<f64> = VecDeque::new();
-                    let report = index.refresh(engine.as_ref(), &mut |done, total, path| {
+                    let report = index.refresh(engine.as_ref(), &mut |done, total, path, slow| {
                         let took = last.elapsed();
                         if done > 0 {
                             recent.push_back(took.as_secs_f64());
@@ -135,8 +226,22 @@ impl Indexer {
                                 std::thread::sleep(took.mul_f64(rest).min(Duration::from_secs(3)));
                             }
                         }
+                        // A short breather even in Fast, so a click in the window (Resume, Scan now, a setting)
+                        // can take its turn to save instead of waiting behind a long run of files.
+                        std::thread::sleep(Duration::from_millis(15));
                         last = Instant::now();
+                        *worker.phase.lock().unwrap() = Some(last);
                         let mut status = worker.status.lock().unwrap();
+                        // Too much memory held: stop here, start the engine afresh, and carry on.
+                        if crate::platform::memory_mb() > limit && engine.is_some() {
+                            crate::platform::release_memory();
+                            if crate::platform::memory_mb() > limit {
+                                memory_full.store(true, Ordering::SeqCst);
+                                return false;
+                            }
+                        }
+                        status.state = "reading".into();
+                        status.slow_skipped = slow_before + slow;
                         status.indexing = true;
                         status.done = done;
                         status.total = total;
@@ -145,13 +250,14 @@ impl Indexer {
                             let each = recent.iter().sum::<f64>() / recent.len() as f64 * (1.0 + rest);
                             (each * total.saturating_sub(done) as f64) as u64
                         });
-                        !worker.restart.load(Ordering::SeqCst)
+                        !worker.restart.load(Ordering::SeqCst) && !worker.hold.load(Ordering::SeqCst)
                     })?;
                     index.set_setting("skipped", &format!("{},{}", report.skipped_code, report.skipped_projects))?;
+                    index.set_setting("skipped_photos", &report.skipped_photos.to_string())?;
                     // Hashes for files read before they existed, a few at a time.
                     while index.backfill_hashes(200)? > 0 && !worker.restart.load(Ordering::SeqCst) {}
                     // Meaning vectors for new words. Search works meanwhile and improves as this goes.
-                    if let (Some(meaning), false) = (worker.meaning(), index.setting("meaning")?.as_deref() == Some("off")) {
+                    if let (Some(meaning), true, false) = (worker.meaning(), MEANING_ENABLED, index.setting("meaning")?.as_deref() == Some("off")) {
                         index.set_meaning(Some(meaning));
                         loop {
                             let waiting = index.embed_pending(64)?;
@@ -171,7 +277,14 @@ impl Indexer {
                     // Picture vectors, a few at a time, after everything else is done.
                     if let (Some(clip), false) = (worker.clip.get().cloned(), index.setting("pictures")?.as_deref() == Some("off")) {
                         index.set_clip(Some(clip));
+                        worker.status.lock().unwrap().state = "pictures".into();
                         loop {
+                            *worker.phase.lock().unwrap() = Some(Instant::now());
+                            // The switch is read for every batch, so turning it off stops this at once.
+                            if index.setting("pictures")?.as_deref() == Some("off") {
+                                worker.status.lock().unwrap().pictures_waiting = 0;
+                                break;
+                            }
                             let waiting = index.embed_pictures(8)?;
                             worker.status.lock().unwrap().pictures_waiting = waiting;
                             if waiting == 0 || worker.restart.load(Ordering::SeqCst) || is_paused() {
@@ -192,6 +305,19 @@ impl Indexer {
                     };
                     status.indexing = worker.restart.load(Ordering::SeqCst);
                     status.eta = None;
+                    status.state = if status.paused { "paused" } else { "idle" }.into();
+                }
+                *worker.phase.lock().unwrap() = None;
+                if memory_full.swap(false, Ordering::SeqCst) {
+                    drop(engine.take());
+                    crate::platform::release_memory();
+                    engine = load_engine().ok().map(Arc::new);
+                    let now = crate::platform::memory_mb();
+                    if now > limit * 2 / 3 {
+                        limit = now + 700;
+                    }
+                    worker.status.lock().unwrap().memory_resets += 1;
+                    continue;
                 }
                 // Watch the folders so a new file is read within moments, not at the next look.
                 let watching = watcher_for(&wake_again, &mut watcher);
@@ -202,6 +328,29 @@ impl Indexer {
             }
         });
         indexer
+    }
+
+    /// Holds reading, waits for the file in hand to finish, runs `work`, then lets reading carry on.
+    /// Only one such job can run at a time.
+    pub fn while_idle<T>(&self, work: impl FnOnce() -> T) -> Result<T, String> {
+        if MAINTENANCE.swap(true, Ordering::SeqCst) {
+            return Err("The index is already being shrunk.".into());
+        }
+        self.hold.store(true, Ordering::SeqCst);
+        self.status.lock().unwrap().paused = true;
+        // A file being read can take up to its time limit, and a skipped one a little longer to stop.
+        let give_up = Instant::now() + Duration::from_secs(150);
+        let mut quiet = 0;
+        while quiet < 3 && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(200));
+            quiet = if self.phase.lock().unwrap().is_none() { quiet + 1 } else { 0 };
+        }
+        let busy = self.phase.lock().unwrap().is_some();
+        let result = if busy { Err("Reading is still busy with a file. Try again in a minute.".to_owned()) } else { Ok(work()) };
+        MAINTENANCE.store(false, Ordering::SeqCst);
+        self.hold.store(is_paused(), Ordering::SeqCst);
+        let _ = self.wake.send(());
+        result
     }
 
     /// Call after the list of folders changes.
@@ -222,7 +371,16 @@ impl Indexer {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        let mut status = self.status.lock().unwrap().clone();
+        let started = *self.phase.lock().unwrap();
+        status.secs = started.map_or(0, |t| t.elapsed().as_secs());
+        status.finishing = status.paused && started.is_some();
+        status.shrinking = MAINTENANCE.load(Ordering::SeqCst);
+        status.memory_mb = crate::platform::memory_mb();
+        if status.paused && !status.finishing {
+            status.state = "paused".into();
+        }
+        status
     }
 }
 
@@ -233,6 +391,9 @@ fn watcher_for(wake: &Sender<()>, current: &mut Option<RecommendedWatcher>) -> b
         return current.is_some();
     };
     let last = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(5)));
+    // A rename is two events close together, and a copy is many. The first one wakes the scan at once; the
+    // rest, which would otherwise be dropped, make it look once more when things have settled.
+    let trailing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (wake, seen) = (wake.clone(), last);
     let handler = move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
@@ -243,6 +404,13 @@ fn watcher_for(wake: &Sender<()>, current: &mut Option<RecommendedWatcher>) -> b
         if last.elapsed() > Duration::from_secs(1) {
             *last = Instant::now();
             let _ = wake.send(());
+        } else if !trailing.swap(true, Ordering::SeqCst) {
+            let (wake, trailing) = (wake.clone(), trailing.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                trailing.store(false, Ordering::SeqCst);
+                let _ = wake.send(());
+            });
         }
     };
     let Ok(mut fresh) = notify::recommended_watcher(handler) else { return false };

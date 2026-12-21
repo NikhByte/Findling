@@ -12,8 +12,10 @@ pub mod query;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::types::Value;
@@ -51,6 +53,15 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// What `Index::shrink` did, in bytes of the index file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShrinkReport {
+    pub before: u64,
+    pub after: u64,
+    /// Word meanings that were forgotten.
+    pub meaning_removed: usize,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
     pub added: usize,
@@ -58,9 +69,13 @@ pub struct IndexReport {
     pub unchanged: usize,
     pub removed: usize,
     pub failed: usize,
+    /// Skipped because reading them took longer than the limit.
+    pub slow: usize,
     /// Left out as code or data files, and as software project folders.
     pub skipped_code: usize,
     pub skipped_projects: usize,
+    /// Camera photos not read yet, because only screenshots are read unless "photos" is set to "all".
+    pub skipped_photos: usize,
     /// The first file that could not be saved, if any; the scan carries on past it.
     pub problem: Option<String>,
 }
@@ -190,10 +205,69 @@ pub struct Index {
     db: Connection,
     meaning: Option<Arc<Meaning>>,
     clip: Option<Arc<Clip>>,
+    /// How long one file may take to read before it is given up on.
+    read_limit: Duration,
+}
+
+/// A file that takes longer than this to read is skipped, so one bad file can never freeze the queue.
+/// `FINDLING_READ_LIMIT_SECS` changes it for trials.
+pub const READ_LIMIT: Duration = Duration::from_secs(60);
+
+/// Marks in the `failed` column: 1 could not be read (tried again at each start), 2 took too long (left alone
+/// until the file changes).
+const FAILED_READ: i64 = 1;
+const FAILED_SLOW: i64 = 2;
+
+/// Runs `work` on its own thread and waits at most `limit` for it. `None` means it was too slow: the work is told
+/// to stop at its next safe point, and its thread is kept in `late` so the next file can wait for it to end.
+fn run_within<T: Send + 'static>(
+    limit: Duration,
+    late: &mut Vec<JoinHandle<()>>,
+    work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+) -> Option<std::thread::Result<T>> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let flag = cancel.clone();
+    let handle = std::thread::Builder::new().spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(flag)));
+        let _ = tx.send(outcome);
+    });
+    let Ok(handle) = handle else {
+        return Some(Err(Box::new("could not start a reading thread")));
+    };
+    match rx.recv_timeout(limit) {
+        Ok(outcome) => {
+            let _ = handle.join();
+            Some(outcome)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            late.push(handle);
+            None
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(Box::new("the reading thread stopped"))),
+    }
+}
+
+/// Gives threads left over from skipped files a little time to finish, so two files are not read at once.
+fn wait_for_late(late: &mut Vec<JoinHandle<()>>, up_to: Duration) {
+    let end = Instant::now() + up_to;
+    late.retain(|h| !h.is_finished());
+    while !late.is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+        late.retain(|h| !h.is_finished());
+    }
 }
 
 pub fn data_dir() -> Result<PathBuf> {
     Ok(dirs::data_dir().context("no data directory on this system")?.join("findling"))
+}
+
+/// One setting, read without taking part in the writers' queue: a reader never waits for, or blocks, a scan that is saving files.
+pub fn read_setting(path: &Path, key: &str) -> Result<Option<String>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
 }
 
 /// `FINDLING_DB` points at a throwaway index for trials.
@@ -218,7 +292,7 @@ impl Index {
             create_private_dir(dir)?;
         }
         let db = Connection::open(path)?;
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS roots (path TEXT PRIMARY KEY);
@@ -241,7 +315,11 @@ impl Index {
              CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS image_vecs (id INTEGER PRIMARY KEY, vec BLOB NOT NULL);",
         )?;
-        let mut index = Self { db, meaning: None, clip: None };
+        let read_limit = std::env::var("FINDLING_READ_LIMIT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(READ_LIMIT, Duration::from_secs);
+        let mut index = Self { db, meaning: None, clip: None, read_limit };
         // An index made before content hashes existed gets the column.
         let has_hash = index
             .db
@@ -275,6 +353,16 @@ impl Index {
         Ok(())
     }
 
+    /// How long one file may take before it is skipped.
+    pub fn read_limit(&self) -> Duration {
+        self.read_limit
+    }
+
+    /// Changes how long one file may take before it is skipped.
+    pub fn set_read_limit(&mut self, limit: Duration) {
+        self.read_limit = limit;
+    }
+
     /// Lets searches also match words by meaning. Without it, only spelling is used.
     pub fn set_meaning(&mut self, meaning: Option<Arc<Meaning>>) {
         self.meaning = meaning;
@@ -293,11 +381,11 @@ impl Index {
         }
     }
 
-    /// Pictures that look like the words, best first. Each carries a score relative to the best.
+    /// Pictures that look like the words, best first. The score is from the model itself (50 is the lowest that is shown),
+    /// not relative to the best one, so a poor match is never shown as 100.
     pub fn pictures(&self, words: &str) -> Result<Vec<Hit>> {
         let Some(clip) = &self.clip else { return Ok(Vec::new()) };
         let found = clip.look_like(&self.db, words)?;
-        let best = found.first().map_or(1.0, |f| f.1.max(0.001));
         let mut out = Vec::new();
         for (id, score) in found {
             let row = self.db.query_row(
@@ -310,13 +398,14 @@ impl Index {
                 id,
                 path,
                 kind,
-                modified,
+                // Stored in nanoseconds, like every other hit.
+                modified: modified / 1_000_000_000,
                 snippet: String::new(),
                 terms: Vec::new(),
                 via: Some("looks like it".to_owned()),
                 sense: true,
                 similar: 0,
-                score: Some((score / best * 100.0).round().clamp(1.0, 100.0) as u8),
+                score: Some((50.0 + (score - clip::MIN_SCORE) / (clip::GOOD_SCORE - clip::MIN_SCORE) * 50.0).round().clamp(50.0, 100.0) as u8),
                 counts: Vec::new(),
                 matched: 1,
                 total: 1,
@@ -430,7 +519,7 @@ impl Index {
 
     /// Lets files that could not be read be tried once more, since a failure can be passing.
     pub fn retry_failed(&self) -> Result<()> {
-        self.db.execute("UPDATE files SET mtime = -1 WHERE failed = 1", [])?;
+        self.db.execute("UPDATE files SET mtime = -1 WHERE failed = ?1", [FAILED_READ])?;
         Ok(())
     }
 
@@ -438,22 +527,73 @@ impl Index {
     pub fn failed_paths(&self, limit: usize) -> Result<Vec<String>> {
         Ok(self
             .db
-            .prepare("SELECT path FROM files WHERE failed = 1 ORDER BY path LIMIT ?1")?
+            .prepare("SELECT path FROM files WHERE failed > 0 ORDER BY path LIMIT ?1")?
             .query_map([limit as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn failed_count(&self) -> Result<usize> {
-        let sql = "SELECT count(*) FROM files WHERE failed = 1";
+        let sql = "SELECT count(*) FROM files WHERE failed > 0";
         Ok(self.db.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
     }
 
+    /// Bytes the index file takes, and bytes inside it that are free and could be given back.
+    pub fn sizes(&self) -> Result<(u64, u64)> {
+        let pragma = |name: &str| -> Result<u64> { Ok(self.db.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))? as u64) };
+        let page = pragma("page_size")?;
+        Ok((pragma("page_count")? * page, pragma("freelist_count")? * page))
+    }
+
+    /// Makes the index file smaller: optionally forgets word meanings nobody uses, joins the search index's many
+    /// pieces into one, and gives the free space back to the disk. Nothing in the files themselves is touched, and
+    /// every file stays searchable. Nothing else may write to the index meanwhile.
+    ///
+    /// `free_bytes` is the room left on the disk, if known: the work needs about as much as the index takes.
+    pub fn shrink(&mut self, drop_meaning: bool, free_bytes: Option<u64>) -> Result<ShrinkReport> {
+        let (before, _) = self.sizes()?;
+        let check: String = self.db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if check != "ok" {
+            bail!("The index did not pass its safety check ({check}), so nothing was changed.");
+        }
+        if let Some(free) = free_bytes.filter(|free| *free < before) {
+            bail!(
+                "Shrinking needs about {} MB of free disk space and only {} MB is free, so nothing was changed.",
+                before / 1_048_576,
+                free / 1_048_576
+            );
+        }
+        let meaning_removed = if drop_meaning { self.db.execute("DELETE FROM word_vecs", [])? } else { 0 };
+        // Joins every piece of the search index into one and drops what deleted files left behind.
+        self.db.execute("INSERT INTO texts(texts) VALUES ('optimize')", [])?;
+        self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        self.db.execute_batch("VACUUM")?;
+        self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        let (after, _) = self.sizes()?;
+        Ok(ShrinkReport { before, after, meaning_removed })
+    }
+
+    /// Files skipped because reading them took too long.
+    pub fn slow_count(&self) -> Result<usize> {
+        let sql = "SELECT count(*) FROM files WHERE failed = ?1";
+        Ok(self.db.query_row(sql, [FAILED_SLOW], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// Paths of files skipped because reading them took too long.
+    pub fn slow_paths(&self, limit: usize) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare("SELECT path FROM files WHERE failed = ?1 ORDER BY path LIMIT ?2")?
+            .query_map(params![FAILED_SLOW, limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Brings the index up to date with every root. Never touches the files themselves.
-    /// `progress` gets (done, total, current path) and returns false to stop.
+    /// `progress` gets (done, total, current path, files skipped as too slow so far) before each file, and returns
+    /// false to stop.
     pub fn refresh(
         &mut self,
-        ocr: Option<&Ocr>,
-        progress: &mut dyn FnMut(usize, usize, &str) -> bool,
+        ocr: Option<&Arc<Ocr>>,
+        progress: &mut dyn FnMut(usize, usize, &str, usize) -> bool,
     ) -> Result<IndexReport> {
         let mut report = IndexReport::default();
         let roots = self.roots()?;
@@ -468,6 +608,7 @@ impl Index {
         // Folders can sit inside other added folders, so the same file may be reached twice.
         let mut visited: HashSet<String> = HashSet::new();
         let include_code = self.setting("include_code")?.as_deref() == Some("true");
+        let all_pictures = self.setting("photos")?.as_deref() == Some("all");
         let skipped_projects = std::cell::Cell::new(0);
         for root in &roots {
             let walk = WalkDir::new(root).into_iter().filter_entry(|e| {
@@ -496,10 +637,6 @@ impl Index {
                 if meta.len() > kind.limit_for(entry.path()) {
                     continue;
                 }
-                // Without the models, leave images for later instead of marking them failed.
-                if kind == Kind::Image && ocr.is_none() {
-                    continue;
-                }
                 let mtime = meta
                     .modified()
                     .ok()
@@ -509,6 +646,15 @@ impl Index {
                 let old = known.remove(path);
                 if matches!(old, Some((_, m, s)) if m == mtime && s == size) {
                     report.unchanged += 1;
+                    continue;
+                }
+                // Camera photos are only read when asked for. One already in the index keeps being kept up to date.
+                if kind == Kind::Image && !all_pictures && old.is_none() && !extract::looks_like_screenshot(entry.path()) {
+                    report.skipped_photos += 1;
+                    continue;
+                }
+                // Without the models, leave images for later instead of marking them failed.
+                if kind == Kind::Image && ocr.is_none() {
                     continue;
                 }
                 pending.push(Pending { path: path.to_owned(), kind, mtime, size, old: old.map(|o| o.0) });
@@ -549,26 +695,38 @@ impl Index {
             }
         }
 
-        // Cheap files first so search is useful at once, then newest first.
-        pending.sort_by_key(|p| (p.kind == Kind::Image, p.kind == Kind::Pdf, -p.mtime));
+        // Cheap files first so search is useful at once, then screenshots before photos, newest first.
+        pending.sort_by_cached_key(|p| {
+            let photo = p.kind == Kind::Image && !extract::looks_like_screenshot(Path::new(&p.path));
+            (p.kind == Kind::Image, p.kind == Kind::Pdf, photo, -p.mtime)
+        });
         pending.dedup_by(|a, b| a.path == b.path);
         let total = pending.len();
+        let mut late: Vec<JoinHandle<()>> = Vec::new();
         for (done, item) in pending.into_iter().enumerate() {
-            if !progress(done, total, &item.path) {
+            if !progress(done, total, &item.path, report.slow) {
                 break;
             }
             // A broken file must not stop the rest.
             // The same picture under another name, or moved, is not read again.
             let hash = hash_of(Path::new(&item.path), item.kind, item.size);
             let (data, failed) = match hash.as_deref().and_then(|h| self.reusable(h, &item.path)) {
-                Some(data) => (data, false),
+                Some(data) => (data, 0),
                 None => {
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        extract::extract(Path::new(&item.path), item.kind, ocr)
-                    }));
+                    // Reading happens on its own thread, so a file that never ends can be walked away from.
+                    wait_for_late(&mut late, Duration::from_secs(30));
+                    let (path, kind, engine) = (item.path.clone(), item.kind, ocr.cloned());
+                    let outcome = run_within(self.read_limit, &mut late, move |cancel| {
+                        ocr::set_cancel(Some(cancel));
+                        extract::extract(Path::new(&path), kind, engine.as_deref())
+                    });
                     match outcome {
-                        Ok(Ok(data)) => (data, false),
-                        _ => (extract::Extracted::default(), true),
+                        Some(Ok(Ok(data))) => (data, 0),
+                        None => {
+                            report.slow += 1;
+                            (extract::Extracted::default(), FAILED_SLOW)
+                        }
+                        _ => (extract::Extracted::default(), FAILED_READ),
                     }
                 }
             };
@@ -578,15 +736,16 @@ impl Index {
                 continue;
             }
             match (failed, item.old) {
-                (true, _) => report.failed += 1,
-                (false, Some(_)) => report.updated += 1,
-                (false, None) => report.added += 1,
+                (FAILED_SLOW, _) => {}
+                (FAILED_READ, _) => report.failed += 1,
+                (_, Some(_)) => report.updated += 1,
+                (_, None) => report.added += 1,
             }
         }
         Ok(report)
     }
 
-    fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: bool, hash: Option<&str>) -> Result<()> {
+    fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: i64, hash: Option<&str>) -> Result<()> {
         let pages = serde_json::to_string(&data.pages)?;
         let tx = self.db.transaction()?;
         if let Some(id) = item.old {

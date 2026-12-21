@@ -2,7 +2,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { dragFile, duration, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
+import { dragFile, dragFiles, duration, pausedText, slowNote, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
 import { FilterBar } from './FilterBar';
 import { Grid } from './Grid';
 import { MatchCrop } from './MatchCrop';
@@ -57,6 +57,8 @@ export default function App() {
   const setMinScore = (min: number) => setRelevance({ query, min });
   const [hidden, setHidden] = useState(0);
   const [partial, setPartial] = useState(false);
+  // Pictures that look like the typed words, listed below the real matches.
+  const [lookalikes, setLookalikes] = useStored<string>('lookalikes', 'on');
   const [loading, setLoading] = useState(true);
   const [took, setTook] = useState<number | null>(null);
   const [tipSeen, setTipSeen] = useStored<number>('tipSeen', 0);
@@ -68,6 +70,9 @@ export default function App() {
   const [lookingNow, setLookingNow] = useState(false);
   // The dropdown under the search box opens when it is clicked or typed in, not when the window starts.
   const [dropdown, setDropdown] = useState(false);
+  // True after the arrow keys have stepped through results from the search box, so Left and Right keep stepping
+  // until you type or click in the box again.
+  const stepping = useRef(false);
   const suggestions = useSuggestions(query);
 
   const report = useCallback((e: unknown) => setError(String(e)), []);
@@ -100,7 +105,7 @@ export default function App() {
     let stale = false;
     const started = performance.now();
     setLoading(true);
-    invoke<Card[]>('search', { query, kind: scope.kind, folder: scope.folder, sort, group, mode, partial, limit })
+    invoke<Card[]>('search', { query, kind: scope.kind, folder: scope.folder, sort, group, mode, partial, limit, lookalikes: lookalikes !== 'off' })
       .then((all) => {
         if (stale) return;
         setTook(Math.round(performance.now() - started));
@@ -117,10 +122,14 @@ export default function App() {
     return () => {
       stale = true;
     };
-  }, [query, scope, sort, group, mode, partial, minScore, limit, files, report]);
+  }, [query, scope, sort, group, mode, partial, minScore, limit, files, lookalikes, report]);
 
   useEffect(() => setLimit(PAGE), [query, scope, sort, mode, partial]);
   useEffect(() => setPartial(false), [query, scope, mode]);
+  // When no file has every word, show the files that have some of them instead of an empty list.
+  useEffect(() => {
+    if (!loading && mode === 'all' && !partial && cards.length === 0 && counts.some((c) => c.files > 0)) setPartial(true);
+  }, [loading, mode, partial, cards.length, counts]);
   useEffect(() => {
     let stale = false;
     invoke<WordCount[]>('word_counts', { query, kind: scope.kind, folder: scope.folder })
@@ -234,6 +243,15 @@ export default function App() {
     reload();
   };
   const openChecked = () => checked.forEach((id) => open(id, false));
+  // The files themselves, so Ctrl+V in a file manager pastes them.
+  const copyFilesChecked = () =>
+    invoke<number>('copy_files', { ids: checked })
+      .then((n) => say(n === 1 ? '1 file copied. Paste it in a folder.' : `${n} files copied. Paste them in a folder.`))
+      .catch(report);
+  const copyNames = () => {
+    const names = cards.filter((c) => checked.includes(c.id)).map((c) => fileName(c.path)).join('\n');
+    navigator.clipboard.writeText(names).then(() => say(`${checked.length} names copied`)).catch(report);
+  };
   const copyChecked = () => {
     const paths = cards.filter((c) => checked.includes(c.id)).map((c) => c.path).join('\n');
     navigator.clipboard.writeText(paths).then(() => say(`${checked.length} paths copied`)).catch(report);
@@ -252,6 +270,32 @@ export default function App() {
     }
     input.current?.focus();
   };
+  // The bar shown above the results while several are picked; it is the same in the list and in the grid.
+  const selectionBar = checked.length > 0 && (
+    <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-white text-xs">
+      <span className="font-medium">{checked.length} selected of {cards.length}</span>
+      {bulkTrash ? (
+        <>
+          <span>Move {checked.length} files to the trash?</span>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={trashChecked}>Move</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(false)}>Cancel</button>
+        </>
+      ) : (
+        <>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" title="Copy the files; paste them in a folder" onClick={copyFilesChecked}>Copy files</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyChecked}>Copy paths</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyNames}>Copy names</button>
+          {checked.length < cards.length && <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setChecked(cards.map((c) => c.id))}>Select all {cards.length}</button>}
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={openChecked}>Open</button>
+          <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(true)}>Trash</button>
+          <button className="ml-auto rounded px-2 py-0.5 cursor-pointer underline" onClick={() => setChecked([])}>Clear</button>
+        </>
+      )}
+    </div>
+  );
+  // Dragging one of several picked files takes them all; any other tile drags only itself.
+  const dragCard = (e: React.DragEvent, card: Card) =>
+    checked.length > 1 && checked.includes(card.id) ? dragFiles(e, cards.filter((c) => checked.includes(c.id)).map((c) => c.path)) : dragFile(e, card.path);
   const removeRoot = (path: string) => {
     setScope({ kind: scope.kind, folder: null });
     run('remove_root', { path });
@@ -297,8 +341,25 @@ export default function App() {
     // Typing anywhere goes to the search box, even after a clicked button has disappeared.
     if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) input.current?.focus();
     const searchSelection = input.current?.value.slice(input.current.selectionStart ?? 0, input.current.selectionEnd ?? 0);
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || (grid && !viewing && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))) {
+    // Left and Right step through the results, except where they edit text: in the search box they step
+    // only at the very start or end of the typed text, and Alt+Left / Alt+Right always step.
+    const field = document.activeElement as HTMLElement | null;
+    const typing = !!field && (field.tagName === 'INPUT' || field.tagName === 'TEXTAREA' || field.tagName === 'SELECT' || field.isContentEditable);
+    const box = input.current;
+    const atStart = !!box && box.selectionStart === 0 && box.selectionEnd === 0;
+    const atEnd = !!box && box.selectionStart === box.value.length && box.selectionEnd === box.value.length;
+    const sideways = e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+    const mayStep =
+      !sideways ||
+      (grid && !viewing && !typing) ||
+      e.altKey ||
+      !typing ||
+      (field === box && (stepping.current || (e.key === 'ArrowLeft' && atStart) || (e.key === 'ArrowRight' && atEnd)));
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || sideways) && mayStep && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
+      // The suggestions drop over the list; moving through results closes them so the list can be seen.
+      setDropdown(false);
+      stepping.current = field === box;
       const at = cards.findIndex((c) => c.id === selected);
       // In the grid, up and down move by a row.
       const columns = grid && !viewing ? Math.max(1, Math.floor((window.innerWidth - 240) / 202)) : 1;
@@ -314,7 +375,8 @@ export default function App() {
     } else if (e.key === 'g' && e.ctrlKey) {
       e.preventDefault();
       setting('view', grid ? 'list' : 'grid');
-    } else if (e.key === 'a' && e.ctrlKey && !query && document.activeElement === input.current) {
+    } else if (e.key === 'a' && e.ctrlKey && cards.length > 0 && (field === box || !typing)) {
+      // Every shown result, with or without a search typed. Triple-click still selects the typed words.
       e.preventDefault();
       setChecked(cards.map((c) => c.id));
     } else if (e.key === 'Escape') {
@@ -325,10 +387,24 @@ export default function App() {
       else if (query) setQuery('');
       else if (scope.kind || scope.folder) setScope({ kind: null, folder: null });
       else invoke('close_window').catch(report);
+    } else if (e.key.toLowerCase() === 'v' && e.ctrlKey && !e.shiftKey && !e.altKey) {
+      // Files copied in a file manager are added to the index. Anything else (text) pastes as usual, so the
+      // paste is left alone and only undone if the clipboard turned out to hold files.
+      const before = box ? query : null;
+      invoke<{ added: number; known: number }>('paste_files')
+        .then(({ added, known }) => {
+          if (added + known === 0) return;
+          if (before !== null) setQuery(before);
+          say(added > 0
+            ? `Added ${added} ${added === 1 ? 'item' : 'items'} to the index${known ? `, ${known} already there` : ''}. Reading starts in a moment.`
+            : known === 1 ? 'That one is already in the index.' : `Those ${known} are already in the index.`);
+        })
+        .catch(report);
     } else if (e.key.toLowerCase() === 'c' && e.ctrlKey && !window.getSelection()?.toString() && !searchSelection) {
       // Otherwise the browser's own copy of nothing replaces ours.
       e.preventDefault();
-      copy(e.shiftKey);
+      if (checked.length > 0) copyFilesChecked();
+      else copy(e.shiftKey);
     }
   };
 
@@ -359,6 +435,14 @@ export default function App() {
         onCopyImage={copyImage}
         onTrash={() => setTrashing(preview.id)}
         onBack={grid ? () => setViewing(false) : undefined}
+        result={{
+          at: cards.findIndex((c) => c.id === selected),
+          of: cards.length,
+          step: (by) => {
+            const next = cards[cards.findIndex((c) => c.id === selected) + by];
+            if (next) setSelected(next.id);
+          },
+        }}
       />
     ) : (
       <section className="flex-1" />
@@ -421,8 +505,8 @@ export default function App() {
             aria-label="Search"
             placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
             value={query}
-            onChange={(e) => { setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
-            onClick={() => setDropdown(true)}
+            onChange={(e) => { stepping.current = false; setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
+            onClick={() => { stepping.current = false; setDropdown(true); }}
             onBlur={() => setDropdown(false)}
             onKeyDown={(e) => {
               if (e.key === 'Tab' && suggestions.length && !e.shiftKey) {
@@ -517,6 +601,14 @@ export default function App() {
                 </button>
               )}
               <span className="ml-auto flex items-center gap-2 text-(--dim)">
+                <button
+                  aria-pressed={lookalikes !== 'off'}
+                  title="Also list pictures that look like the words you typed, below the files that contain them"
+                  onClick={() => setLookalikes(lookalikes === 'off' ? 'on' : 'off')}
+                  className={`rounded-md border border-(--line) px-2 py-0.5 cursor-pointer ${lookalikes !== 'off' ? 'bg-(--accent) text-white' : ''}`}
+                >
+                  Look-alike pictures
+                </button>
                 {(scored || minScore > 0) && (
                   <span className="flex items-center gap-1">
                     Relevance
@@ -545,6 +637,9 @@ export default function App() {
                   </span>
                 )}
               </span>
+              {cards.length > 1 && checked.length === 0 && (
+                <button className="underline cursor-pointer" title="Select every shown result (Ctrl+A)" onClick={() => setChecked(cards.map((c) => c.id))}>Select all</button>
+              )}
               <span className="text-(--dim) whitespace-nowrap">{cards.length}{cards.length >= limit ? '+' : ''} shown{took !== null && ` · ${took} ms`}</span>
             </div>
 
@@ -591,7 +686,8 @@ export default function App() {
             <main className="flex-1 flex min-h-0">
               {grid && !viewing ? (
                 <div className="flex-1 overflow-auto flex flex-col">
-                  {cards.length === 0 ? nothing : <Grid size={tile} cards={cards} selected={selected} onSelect={(id) => { setSelected(id); input.current?.focus(); }} onView={(id) => { setSelected(id); setViewing(true); }} />}
+                  {selectionBar && <div className="sticky top-0 z-10">{selectionBar}</div>}
+                  {cards.length === 0 ? nothing : <Grid size={tile} cards={cards} selected={selected} checked={checked} onPick={click} onDragCard={dragCard} onView={(id) => { setSelected(id); setViewing(true); }} />}
                   {more}
                 </div>
               ) : (
@@ -599,32 +695,19 @@ export default function App() {
                   {!grid && (
                     <>
                     <ul className="shrink-0 overflow-auto flex flex-col" style={{ width: listWidth }}>
-                      {checked.length > 0 && (
-                        <li className="sticky top-0 z-10 flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-white text-xs">
-                          <span className="font-medium">{checked.length} selected</span>
-                          {bulkTrash ? (
-                            <>
-                              <span>Move {checked.length} files to the trash?</span>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={trashChecked}>Move</button>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(false)}>Cancel</button>
-                            </>
-                          ) : (
-                            <>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={copyChecked}>Copy paths</button>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={openChecked}>Open</button>
-                              <button className="rounded bg-white/20 px-2 py-0.5 cursor-pointer" onClick={() => setBulkTrash(true)}>Trash</button>
-                              <button className="ml-auto rounded px-2 py-0.5 cursor-pointer underline" onClick={() => setChecked([])}>Clear</button>
-                            </>
-                          )}
-                        </li>
-                      )}
-                      {cards.map((item) => (
+                      {selectionBar && <li className="sticky top-0 z-10">{selectionBar}</li>}
+                      {cards.map((item, at) => (
                         <li key={item.id} className="border-b border-(--line)/60">
+                          {item.via === 'looks like it' && cards[at - 1]?.via !== 'looks like it' && (
+                            <div className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-(--dim) bg-(--soft)">
+                              Pictures that look like your words
+                            </div>
+                          )}
                           <button
                             data-selected={item.id === selected}
                             aria-pressed={checked.includes(item.id)}
                             draggable
-                            onDragStart={(e) => dragFile(e, item.path)}
+                            onDragStart={(e) => dragCard(e, item)}
                             onClick={(e) => click(e, item.id)}
                             onDoubleClick={() => open(item.id, false)}
                             className={`w-full flex flex-col gap-2 text-left px-3 ${SIZES[density]?.pad ?? SIZES.comfortable.pad} border-l-3 cursor-pointer ${checked.includes(item.id) ? 'border-(--accent) bg-(--accent)/15' : item.id === selected ? 'border-(--accent) bg-(--soft)' : 'border-transparent hover:bg-(--soft)'}`}
@@ -636,6 +719,7 @@ export default function App() {
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
                                   <span className={`truncate flex-1 font-medium ${SIZES[density]?.name ?? 'text-sm'}`}><Highlight text={fileName(item.path)} words={item.terms} /></span>
+                                  {item.score !== null && item.score >= 70 && <span className={`shrink-0 rounded-full px-1.5 text-[11px] font-semibold ${item.score >= 90 ? 'bg-(--accent) text-white' : 'border border-(--accent) text-(--accent)'}`}>{item.score >= 90 ? 'Best pick' : 'Strong'}</span>}
                                   {item.score !== null && <span title="Match, compared with the best result" className="shrink-0 rounded-full border border-(--line) bg-(--soft) px-1.5 text-[11px] tabular-nums">{item.score}%</span>}
                                 </div>
                                 <div className={`text-(--dim) ${SIZES[density]?.snippet ?? SIZES.comfortable.snippet}`}><Highlight text={item.snippet} words={item.terms} /></div>
@@ -646,7 +730,7 @@ export default function App() {
                                   </div>
                                 )}
                                 {item.similar > 0 && <div className="truncate text-[11px] text-(--accent)">+{item.similar} near-identical</div>}
-                                {item.via && <div className="truncate text-[11px] text-(--accent)">{item.sense ? 'by meaning' : 'similar word'}: {item.via}</div>}
+                                {item.via && <div className="truncate text-[11px] text-(--accent)">{item.via === 'looks like it' ? 'Looks like your words' : `${item.sense ? 'by meaning' : 'similar word'}: ${item.via}`}</div>}
                                 <div className="truncate text-[11px] text-(--dim) opacity-80">{shortDate(item.modified)} · {folderName(item.path)}</div>
                               </div>
                             </div>
@@ -687,21 +771,42 @@ export default function App() {
 
       <footer className="flex items-center gap-3 px-4 py-1.5 border-t border-(--line) text-[11px] text-(--dim)">
         {status?.paused ? (
-          <span className="text-(--accent)">Reading is paused</span>
+          <span className="text-(--accent) truncate">{pausedText(status)}</span>
+        ) : status?.state === 'looking' && status.secs >= 3 ? (
+          <span>Looking through your folders for new and changed files… {status.secs} s</span>
+        ) : status?.state === 'pictures' && status.pictures_waiting > 0 ? (
+          <span>Learning what {status.pictures_waiting} {status.pictures_waiting === 1 ? 'picture shows' : 'pictures show'}…</span>
         ) : status?.indexing && status.total > 0 ? (
           <>
             <div className="w-28 h-1 rounded bg-(--line) overflow-hidden">
               <div className="h-full bg-(--accent)" style={{ width: `${(status.done / status.total) * 100}%` }} />
             </div>
             <span className="truncate">Reading {status.done + 1} of {status.total}: {status.current}{status.eta !== null && ` · ${duration(status.eta)} left`}</span>
+            {status.secs >= 10 && (
+              <span className="text-(--accent) whitespace-nowrap" title="A file that takes longer than this is skipped, so one bad file cannot block the rest.">
+                this file: {status.secs} s (skipped after {status.limit_secs} s)
+              </span>
+            )}
+            {status.slow_skipped > 0 && <span className="whitespace-nowrap">{status.slow_skipped} skipped as too slow</span>}
           </>
         ) : (
           <span>
             {files} {files === 1 ? 'file' : 'files'} indexed
             {!!overview?.counts.failed && ` · ${overview.counts.failed} could not be read`}
+            {slowNote(overview?.counts.slow ?? 0)}
           </span>
         )}
-        {overview && (
+        {overview && overview.roots.length > 0 && !status?.paused && (
+          <button
+            className="cursor-pointer hover:text-(--accent)"
+            title="Look for new, changed and removed files in your folders right now"
+            disabled={status?.indexing}
+            onClick={() => run('rescan', { reread: false, clear: false }).then(() => say('Looking for new files…'))}
+          >
+            ⟳ Scan now
+          </button>
+        )}
+        {overview && (!status?.paused || status.user_paused) && (
           <button className="cursor-pointer hover:text-(--accent)" onClick={() => setting('paused', String(!status?.paused))}>
             {status?.paused ? '▶ Resume' : '❚❚ Pause'}
           </button>
@@ -712,7 +817,7 @@ export default function App() {
             {undo.length === 1 ? 'Moved to the trash.' : `Moved ${undo.length} files to the trash.`}{' '}
             <button
               className="underline cursor-pointer text-(--accent)"
-              onClick={() => Promise.all(undo.map((path) => invoke('undo_trash', { path }))).then(() => { setUndo(null); say('Put back'); reload(); }).catch(report)}
+              onClick={() => Promise.all(undo.map((path) => invoke('undo_trash', { path }))).then(() => { setUndo(null); say("Put back. It will show in the results in a moment."); reload(); }).catch(report)}
             >
               Undo
             </button>

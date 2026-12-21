@@ -1,6 +1,9 @@
 //! Text recognition with the PaddleOCR models, run locally.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use image::RgbImage;
@@ -10,6 +13,22 @@ use crate::extract::TextLine;
 
 pub struct Ocr {
     engine: OAROCR,
+}
+
+thread_local! {
+    /// Set by whoever gave this thread a file to read, to say the file has taken too long and the work should stop
+    /// at the next safe point.
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Ties a cancel flag to the current thread. Reading checks it between slices and pages.
+pub fn set_cancel(flag: Option<Arc<AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = flag);
+}
+
+/// True when the file being read on this thread has been given up on.
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
 }
 
 /// `FINDLING_MODELS` overrides where `det.onnx`, `rec.onnx` and `dict.txt` are read from.
@@ -44,6 +63,9 @@ impl Ocr {
         let mut lines = Vec::new();
         let mut top = 0;
         loop {
+            if cancelled() {
+                bail!("reading took too long");
+            }
             let bottom = (top + slice).min(h);
             let part = image::imageops::crop_imm(&image, 0, top, w, bottom - top).to_image();
             let first = top == 0;

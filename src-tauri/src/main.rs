@@ -67,6 +67,7 @@ async fn search(
     mode: String,
     partial: bool,
     limit: usize,
+    lookalikes: Option<bool>,
     indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Card>> {
     let sort = match sort.as_str() {
@@ -82,13 +83,15 @@ async fn search(
     };
     let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
     let mut index = open_index()?;
-    if index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
+    // Meaning search is parked for a later version; see `indexer::MEANING_ENABLED`.
+    if crate::indexer::MEANING_ENABLED && index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
         index.set_meaning(indexer.meaning());
     }
     let mut hits = index.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
-    // Pictures that look like the words, after the text matches. Only for plain words.
-    let plain = !query.contains(':') && !query.contains('"') && query.trim().chars().count() >= 3;
-    if plain && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
+    // Pictures that look like the words, after the text matches. Only for plain words, never for an
+    // exact phrase, and only when the result bar's switch is on.
+    let plain = !query.contains(':') && !query.contains('"') && !query.contains('-') && query.trim().chars().count() >= 3;
+    if plain && lookalikes.unwrap_or(true) && !matches!(mode, Mode::Phrase) && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
         if let Some(clip) = indexer.clip() {
             index.set_clip(Some(clip));
             let seen: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
@@ -239,7 +242,7 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
     })
 }
 
-const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery", "pictures"];
+const SETTINGS: &[&str] = &["theme", "view", "paused", "close_to_tray", "group", "include_code", "speed", "meaning", "pause_on_battery", "pictures", "photos"];
 
 #[derive(Serialize)]
 struct Overview {
@@ -253,12 +256,16 @@ struct Overview {
     status: Status,
     autostart: bool,
     index_bytes: u64,
+    /// Space inside the index file that is free and could be given back.
+    index_free_bytes: u64,
     data_dir: String,
     /// Where this app is, for setting up a keyboard shortcut.
     program: String,
     /// Files and project folders left out by the code rules, at the last look.
     skipped_code: usize,
     skipped_projects: usize,
+    /// Camera photos left unread because only screenshots are read.
+    skipped_photos: usize,
 }
 
 /// How many files contain each typed word, for the chips under the search box.
@@ -302,9 +309,11 @@ async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
         status: indexer.status(),
         skipped_code: skipped.0,
         skipped_projects: skipped.1,
+        skipped_photos: index.setting("skipped_photos").map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0),
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         autostart: platform::autostart_enabled(),
         index_bytes: std::fs::metadata(&db).map_or(0, |m| m.len()),
+        index_free_bytes: index.sizes().map_or(0, |s| s.1),
         data_dir: db.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
     })
 }
@@ -315,7 +324,7 @@ async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) ->
         return Err("unknown setting".into());
     }
     open_index()?.set_setting(&key, &value).map_err(fail)?;
-    if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" {
+    if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" || key == "photos" {
         indexer.rescan();
     }
     Ok(())
@@ -346,12 +355,7 @@ async fn rescan(reread: bool, clear: bool, indexer: State<'_, Indexer>) -> Reply
 async fn thumbnail(id: i64) -> Reply<String> {
     let file = open_index()?.file(id).map_err(fail)?;
     let picture = match file.kind {
-        Kind::Image => image::ImageReader::open(&file.path)
-            .map_err(fail)?
-            .with_guessed_format()
-            .map_err(fail)?
-            .decode()
-            .map_err(fail)?,
+        Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, 1, 50).map_err(fail)?,
         Kind::Text => return Err("text files have no picture".into()),
     };
@@ -398,12 +402,7 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
         })
         .ok_or("nothing to show")?;
     let picture = match file.kind {
-        Kind::Image => image::ImageReader::open(&file.path)
-            .map_err(fail)?
-            .with_guessed_format()
-            .map_err(fail)?
-            .decode()
-            .map_err(fail)?,
+        Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, page, 100).map_err(fail)?,
         Kind::Text => return Err("text files have no picture".into()),
     };
@@ -437,12 +436,15 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
 /// Brings a trashed file back to where it was.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[tauri::command]
-async fn undo_trash(path: String) -> Reply<()> {
+async fn undo_trash(path: String, indexer: State<'_, Indexer>) -> Reply<()> {
     use trash::os_limited::{list, restore_all};
     let mut found: Vec<_> = list().map_err(fail)?.into_iter().filter(|i| i.original_path().to_string_lossy() == path).collect();
     found.sort_by_key(|i| i.time_deleted);
-    let newest = found.pop().ok_or("it is no longer in the trash")?;
-    restore_all([newest]).map_err(fail)
+    let newest = found.pop().ok_or("it is no longer in the trash. Look for it in your Trash folder.")?;
+    restore_all([newest]).map_err(|e| format!("Could not put it back: {e}. Look for it in your Trash folder."))?;
+    // The file left the index when it was trashed, so it has to be read again to show up in the results.
+    indexer.rescan();
+    Ok(())
 }
 
 /// macOS gives no way to list or restore the trash from here; the file stays in the Trash.
@@ -452,23 +454,40 @@ async fn undo_trash(_path: String) -> Reply<()> {
     Err("Restore it from the Trash in Finder".into())
 }
 
+/// Puts the chosen files on the clipboard, so they can be pasted into a file manager.
+#[tauri::command]
+async fn copy_files(ids: Vec<i64>, app: tauri::AppHandle) -> Reply<usize> {
+    let index = open_index()?;
+    let paths = ids.into_iter().filter_map(|id| index.file(id).ok()).map(|f| PathBuf::from(f.path)).collect();
+    platform::copy_files(&app, paths)
+}
+
 /// Puts the picture, or a PDF page, on the clipboard. The web view cannot do this itself.
 #[tauri::command]
 async fn copy_image(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
     let file = open_index()?.file(id).map_err(fail)?;
     let picture = match file.kind {
-        Kind::Image => image::ImageReader::open(&file.path)
-            .map_err(fail)?
-            .with_guessed_format()
-            .map_err(fail)?
-            .decode()
-            .map_err(fail)?,
+        Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, page.max(1), 150).map_err(fail)?,
         Kind::Text => return Err("text files have no picture".into()),
     };
     let rgba = picture.into_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     platform::copy_image(&app, rgba.into_raw(), width, height)
+}
+
+/// Opens a picture by what is inside it. An empty file, or one still being written, gets a plain explanation
+/// instead of the decoder's own words.
+fn read_picture(path: &Path) -> Reply<image::DynamicImage> {
+    if std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
+        return Err("This picture is an empty file, so there is nothing to show.".into());
+    }
+    image::ImageReader::open(path)
+        .map_err(fail)?
+        .with_guessed_format()
+        .map_err(fail)?
+        .decode()
+        .map_err(|_| "Findling could not read this picture. It may be damaged, or still being saved.".to_owned())
 }
 
 /// Moves an indexed file to the desktop's trash, from where it can be restored.
@@ -523,6 +542,29 @@ fn add(paths: Vec<PathBuf>, indexer: &Indexer) -> Reply<()> {
 #[tauri::command]
 async fn add_paths(paths: Vec<PathBuf>, indexer: State<'_, Indexer>) -> Reply<()> {
     add(paths, &indexer)
+}
+
+/// How many items pasted from the clipboard were new to the index, and how many were already covered.
+#[derive(Serialize)]
+struct Pasted {
+    added: usize,
+    known: usize,
+}
+
+/// Ctrl+V of files or folders copied in a file manager: adds them to the index. Does nothing, and says so with
+/// zeros, when the clipboard holds something else.
+#[tauri::command]
+async fn paste_files(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Reply<Pasted> {
+    let found: Vec<PathBuf> = platform::clipboard_files(&app).into_iter().filter(|p| p.exists()).collect();
+    let roots = open_index()?.roots().map_err(fail)?;
+    // A file inside a folder that is already indexed needs nothing.
+    let (known, fresh): (Vec<PathBuf>, Vec<PathBuf>) =
+        found.into_iter().partition(|p| roots.iter().any(|r| p.starts_with(r)));
+    let added = fresh.len();
+    if added > 0 {
+        add(fresh, &indexer)?;
+    }
+    Ok(Pasted { added, known: known.len() })
 }
 
 #[tauri::command]
@@ -589,26 +631,47 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
     let setting = |key: &str| index.setting(key).ok().flatten().unwrap_or_else(|| "default".into());
     let (vectors, waiting) = index.meaning_progress().map_err(fail)?;
     Ok(format!(
-        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}\n\
-         Index size: {} bytes\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
-         Text in pictures: {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
+        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}, skipped as too slow {}\n\
+         Index size: {} bytes\nMemory in use: {} MB, reading restarted for memory {} times\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
+         Text in pictures: {}, photos read: {}, camera photos left unread {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
         app.package_info().version,
         system,
         std::env::consts::ARCH,
         index.roots().map_err(fail)?.len(),
-        counts.all, counts.image, counts.pdf, counts.text, counts.failed,
+        counts.all, counts.image, counts.pdf, counts.text, counts.failed, counts.slow,
         std::fs::metadata(&db).map_or(0, |m| m.len()),
-        if status.paused { "paused" } else if status.indexing { "in progress" } else { "idle" },
+        status.memory_mb,
+        status.memory_resets,
+        if status.paused && status.user_paused { "paused by the user" } else if status.paused { "paused on battery" } else if status.indexing { "in progress" } else { "idle" },
         setting("speed"),
         setting("pause_on_battery"),
         setting("include_code"),
         if status.problem.as_deref().is_some_and(|p| p.starts_with("Images are skipped")) { "model missing" } else { "ready" },
+        if setting("photos") == "all" { "all pictures" } else { "screenshots only" },
+        index.setting("skipped_photos").ok().flatten().unwrap_or_else(|| "0".into()),
         if status.meaning_ready { "installed" } else { "not installed" },
         setting("meaning"),
         vectors,
         waiting,
         status.problem.unwrap_or_else(|| "none".into()),
     ))
+}
+
+/// Makes the index file smaller. Reading waits meanwhile and carries on by itself.
+#[tauri::command]
+async fn shrink_index(indexer: State<'_, Indexer>) -> Reply<findling_core::ShrinkReport> {
+    let indexer = indexer.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = default_db_path().map_err(fail)?;
+        indexer
+            .while_idle(|| {
+                let mut index = Index::open(&db).map_err(fail)?;
+                index.shrink(!indexer::MEANING_ENABLED, platform::free_space(&db)).map_err(fail)
+            })
+            .and_then(|done| done)
+    })
+    .await
+    .map_err(fail)?
 }
 
 /// Words that start with what was typed, for the search box.
@@ -742,8 +805,8 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
-            trash_item, undo_trash, crop, copy_image, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
+            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Findling");
