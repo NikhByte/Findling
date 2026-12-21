@@ -36,8 +36,10 @@ jobs:
       - run: npm --prefix ui run build
       - run: cargo check --locked -p findling-app
 
+  # Switched off for now: Findling is Linux only. Remove the `if` line to check macOS and Windows builds again.
   portable:
     name: Builds on ${{ matrix.os }}
+    if: false
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
