@@ -37,10 +37,14 @@
   </style>
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="site.css" />
+  <link rel="modulepreload" href="assets/moments/moments.js" />
+  <link rel="modulepreload" href="assets/moments/lib.js" />
+  <link rel="modulepreload" href="assets/moments/word-highlight/moment.js" />
+  <script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
   <script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
 </head>
 <body>
-<!-- type: software (a Linux desktop app); deal: hero collage, nav-centre, close-type, buttons solid, radius sharp; palette orange on ink; no effect, no moment script -->
+<!-- type: software (a Linux desktop app); deal: hero collage, nav-centre, close-type, buttons solid, radius sharp; palette orange on ink; word-highlight moment in #why, no effect -->
   <header class="nav nav--centre site-nav">
     <div class="wrap nav__bar" id="main-nav">
       <a class="skip-link" href="#top">Skip to content</a>
@@ -53,7 +57,7 @@
     <section id="hero" class="hero hero--collage" data-enter aria-labelledby="hero-h">
       <div class="wrap"><div class="hero-text grid hero__grid">
         <div class="hero__text span-5">
-          <h1 id="hero-h">One search box for everything you have read</h1>
+          <h1 id="hero-h">A desktop search app for your own files</h1>
           <p class="hero__lead">Findling reads your documents, PDFs and screenshots and puts them behind one search box. It reads the text inside images, and nothing is sent anywhere.</p>
           <div class="btn-row">
             <a class="btn btn--primary" href="https://github.com/NikhByte/Findling" target="_blank" rel="noopener noreferrer">View the source</a>
@@ -72,6 +76,12 @@
         </div>
       </div></div>
     </section>
+    <section id="why" class="section statement" data-moment="word-highlight" aria-labelledby="why-h">
+      <div class="wrap">
+        <h2 id="why-h" class="t-label about-label">Why Findling</h2>
+        <p class="mo-wh__text">The screenshot you need is somewhere on your disk. Findling reads the words inside it and finds it <strong>without sending anything away</strong>.</p>
+      </div>
+    </section>
 
     <section id="images" class="section" aria-labelledby="images-h">
       <div class="wrap">
@@ -79,7 +89,7 @@
         <div class="grid beam-project fill">
           <div class="beam-copy  span-6 ">
             <p class="t-label featured-flagship-tag"><span class="live-dot" aria-hidden="true"></span>In images</p>
-            <h3 class="project-heading">The match is boxed on the picture</h3>
+            <h3 class="project-heading">The image search: the match is boxed</h3>
             <p class="project-desc">Text recognition models (PaddleOCR, as ONNX files) run on your computer. Search an amount and the scanned invoice that holds it opens with the match boxed.</p>
             <dl class="spec-rows"><div><dt>Reads</dt><dd>Markdown, PDF, Word, Excel, PowerPoint, EPUB and images</dd></div><div><dt>Scans</dt><dd>Scanned pages and screenshots, including QR codes</dd></div><div><dt>Index</dt><dd>SQLite FTS5 with a trigram tokenizer</dd></div><div><dt>Network</dt><dd>The app has no network code</dd></div></dl>
           </div><figure class="beam-visual  span-6 start-7"><img class="site-shot" src="media/search-scanned-pdf.png" width="1100" height="700" loading="lazy" alt="Findling searching for 4,800: the amount is found on a scanned invoice PDF and boxed on the page"></figure>
@@ -88,24 +98,29 @@
     </section>
     <section id="filters" class="section" aria-labelledby="filters-h">
       <div class="wrap">
-        <div class="section-head section-head--row"><h2 id="filters-h">Narrow any search with a few typed filters</h2></div>
+        <div class="section-head section-head--row"><h2 id="filters-h">Findling narrows any search with typed filters</h2></div>
         <div class="grid beam-project fill">
-          <figure class="beam-visual dk-fig span-6 " role="img" aria-label="Example searches combining words with type, date, link and folder filters"><div class="d-win d-win--dark story-win" aria-hidden="true">
-              <div class="d-win__bar"><span class="d-win__dots"><i></i><i></i><i></i></span><span>search box</span></div>
-              <div class="story-body"><p class="beam-term mono"><span class="dk-hot">timeout type:image date:week</span><br><br>&quot;connection refused&quot; -retry<br>invoice has:link in:receipts<br><br><span class="c">Tab completes a word from your files</span><br><span class="c">Space is a quick look</span></p></div>
-            </div></figure><div class="beam-copy dk-copy span-6 start-7">
+          <div class="beam-copy  span-6 ">
             <p class="t-label featured-flagship-tag"><span class="live-dot" aria-hidden="true"></span>Filters</p>
-            <h3 class="project-heading">Type as you search</h3>
+            <h3 class="project-heading">The filter syntax: typed in the same box</h3>
             <p class="project-desc">Several words must all match. Add filters and operators in the same box, and Findling labels results it found by typo tolerance or by meaning.</p>
             <dl class="spec-rows"><div><dt>Type and place</dt><dd>type:pdf, in:folder</dd></div><div><dt>Dates</dt><dd>date:week, before:2026-03, after:aug</dd></div><div><dt>Contents</dt><dd>has:link, has:email, has:secret</dd></div><div><dt>Phrases</dt><dd>"phrase", a OR b, -word, near:3</dd></div></dl>
-          </div>
+          </div><figure class="beam-visual  span-6 start-7" role="img" aria-label="Example searches combining words with type, date, link and folder filters"><div class="d-win d-win--dark story-win" aria-hidden="true">
+              <div class="d-win__bar"><span class="d-win__dots"><i></i><i></i><i></i></span><span>search box</span></div>
+              <div class="story-body"><p class="beam-term mono"><span class="dk-hot">timeout type:image date:week</span><br><br>&quot;connection refused&quot; -retry<br>invoice has:link in:receipts<br><br><span class="c">Tab completes a word from your files</span><br><span class="c">Space is a quick look</span></p></div>
+            </div></figure>
         </div>
       </div>
     </section>
     <section id="features" class="section" aria-labelledby="features-h">
       <div class="wrap">
         <div class="section-head section-head--row"><h2 id="features-h">Findling keeps search fast and your files untouched</h2></div>
-        <div class="grid feat-grid"><article class="card feat span-4"><h3 class="card-title">Search as you type</h3><p class="card-desc">Partial words work, and every word has to match.</p></article><article class="card feat span-4"><h3 class="card-title">Typos and related words</h3><p class="card-desc">With few exact matches it tries misspellings and related words, and labels them.</p></article><article class="card feat span-4"><h3 class="card-title">Optional meaning search</h3><p class="card-desc">A small local model lets kettle find a file that says teapot.</p></article><article class="card feat span-4"><h3 class="card-title">Quick-open window</h3><p class="card-desc"><code>findling-app --quick</code> opens a small search window.</p></article><article class="card feat span-4"><h3 class="card-title">GNOME search</h3><p class="card-desc">Press Super and type to see results in the overview.</p></article><article class="card feat span-4"><h3 class="card-title">Never changes files</h3><p class="card-desc">It reads your files and never changes or deletes them.</p></article></div>
+        <div class="grid beam-project fill">
+          <div class="beam-copy span-6"><dl class="spec-rows"><div><dt>Search as you type</dt><dd>Partial words work, and every word has to match.</dd></div><div><dt>Typos and related words</dt><dd>With few exact matches it tries misspellings and related words, and labels them.</dd></div><div><dt>Optional meaning search</dt><dd>A small local model lets kettle find a file that says teapot.</dd></div><div><dt>Quick-open window</dt><dd><code>findling-app --quick</code> opens a small search window.</dd></div><div><dt>GNOME search</dt><dd>Press Super and type to see results in the overview.</dd></div><div><dt>Never changes files</dt><dd>It reads your files and never changes or deletes them.</dd></div></dl></div>
+          <figure class="beam-visual span-6 start-7" role="img" aria-label="Findling features at a glance: FTS5 trigram index; Labelled, never silent; kettle finds teapot; findling-app --quick; Super, then type; Read-only on your files">
+            <div class="d-win d-win--dark story-win" aria-hidden="true"><div class="d-win__bar"><span class="d-win__dots"><i></i><i></i><i></i></span><span>Findling</span></div><div class="story-body feat-list"><div class="feat-row"><span class="ic-tile ic-tile--40"><img class="ic" src="assets/icons/sqlite-mark.svg" alt="" width="24" height="24"></span><span>FTS5 trigram index</span></div><div class="feat-row"><span class="ic-tile ic-tile--40"><img class="ic" src="assets/icons/rust.svg" alt="" width="24" height="24"></span><span>Labelled, never silent</span></div><div class="feat-row"><span class="ic-tile ic-tile--40"><img class="ic" src="assets/icons/rust.svg" alt="" width="24" height="24"></span><span>kettle finds teapot</span></div><div class="feat-row"><span class="ic-tile ic-tile--40"><img class="ic" src="assets/icons/linux-tux.svg" alt="" width="24" height="24"></span><span>findling-app --quick</span></div><div class="feat-row"><span class="ic-tile ic-tile--40"><img class="ic" src="assets/icons/ubuntu.svg" alt="" width="24" height="24"></span><span>Super, then type</span></div><div class="feat-row"><span class="ic-tile ic-tile--40"><img class="ic" src="assets/icons/linux-tux.svg" alt="" width="24" height="24"></span><span>Read-only on your files</span></div></div></div>
+          </figure>
+        </div>
       </div>
     </section>
 
@@ -116,11 +131,11 @@
         <div class="grid beam-project fill">
           <div class="beam-copy span-6">
             <p class="t-label featured-flagship-tag"><span class="live-dot" aria-hidden="true"></span>Install</p>
-            <h3 class="project-heading">Tested on Ubuntu 26.04</h3>
+            <h3 class="project-heading">The package: tested on Ubuntu 26.04</h3>
             <p class="project-desc">Download the <code>.deb</code> from the releases page, then install it with apt. Other distributions are untried.</p>
             <div class="project-links"><a class="btn btn--primary" href="https://github.com/NikhByte/Findling" target="_blank" rel="noopener noreferrer">View the source</a><a class="link project-link" href="https://github.com/NikhByte/Findling#readme" target="_blank" rel="noopener noreferrer">Read the README</a></div>
           </div>
-          <figure class="beam-visual span-6 start-7"><div class="d-win d-win--dark story-win" aria-hidden="true">
+          <figure class="beam-visual span-6 start-7" role="img" aria-label="Terminal commands that install the Findling package"><div class="d-win d-win--dark story-win" aria-hidden="true">
               <div class="d-win__bar"><span class="d-win__dots"><i></i><i></i><i></i></span><span>terminal</span></div>
               <div class="story-body"><p class="beam-term mono"><span class="c"># download from the releases page</span><br>$ sudo apt install ./Findling_&lt;version&gt;_amd64.deb<br><br><span class="c"># bind findling-app to a key,</span><br><span class="c"># and findling-app --quick to a second</span></p></div>
             </div></figure>
@@ -134,7 +149,13 @@
         <div class="section-head"><h2 id="close-h">Find it without remembering where</h2><p class="t-small muted">One search box, entirely on your computer.</p></div>
         <a class="btn btn--primary btn--xl btn--wide" href="https://github.com/NikhByte/Findling" target="_blank" rel="noopener noreferrer">View on GitHub<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
       </div>
-      <div class="closing__links"><div class="footer__legal"><span>Findling · by Nikhil, IIT Jodhpur</span><span>See the repository for the licence.</span></div></div>
+      <div class="closing__links">
+        <div class="grid">
+          <div class="span-6 stack-4"><a class="nav__logo" href="#hero">Findling</a><p class="footer__lede">One search box, entirely on your computer.</p></div>
+          <div class="span-3 start-7 footer__col"><h3>On this page</h3><ul><li><a href="#images">In images</a></li><li><a href="#filters">Filters</a></li><li><a href="#features">Features</a></li><li><a href="#install">Install</a></li></ul></div>
+          <div class="span-3 footer__col"><h3>Elsewhere</h3><ul><li><a href="https://github.com/NikhByte/Findling" target="_blank" rel="noopener noreferrer">Source on GitHub</a></li><li><a href="https://github.com/NikhByte/Findling#readme" target="_blank" rel="noopener noreferrer">README</a></li><li><a href="https://github.com/NikhByte" target="_blank" rel="noopener noreferrer">Nikhil on GitHub</a></li></ul></div>
+        </div>
+        <div class="footer__legal"><span>Findling · by Nikhil, IIT Jodhpur</span><span>See the repository for the licence.</span></div></div>
     </div>
   </footer>
   <script type="module" src="assets/system.js"></script>
