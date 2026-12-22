@@ -80,7 +80,7 @@ export function FilterBar({ query, onChange }: Props) {
         )}
       </Menu>
       {filters(query).map((token) => (
-        <span key={token} className="flex items-center rounded-full bg-(--accent) text-white pl-2.5 pr-1 py-0.5 gap-1">
+        <span key={token} className="on flex items-center rounded-full pl-2.5 pr-1 py-0.5 gap-1">
           {token}
           <button className="cursor-pointer px-1 opacity-80 hover:opacity-100" aria-label={`Remove ${token}`} onClick={() => onChange(remove(query, token))}>×</button>
         </span>

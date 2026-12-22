@@ -79,6 +79,12 @@ export const tilde = (path: string) => path.replace(/^\/home\/[^/]+/, '~');
 
 export const folderName = (path: string) => tilde(path.split('/').slice(0, -1).join('/'));
 
+/** The last two folders of a path, so a long path still says where the file is. */
+export const shortFolder = (path: string) => {
+  const parts = folderName(path).split('/').filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : folderName(path);
+};
+
 export const shortDate = (seconds: number) =>
   new Date(seconds * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 

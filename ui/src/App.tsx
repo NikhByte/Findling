@@ -2,7 +2,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { dragFile, dragFiles, duration, pausedText, slowNote, fileName, folderName, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
+import { dragFile, dragFiles, duration, pausedText, slowNote, fileName, folderName, shortFolder, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
 import { FilterBar } from './FilterBar';
 import { Grid } from './Grid';
 import { MatchCrop } from './MatchCrop';
@@ -494,11 +494,12 @@ export default function App() {
   return (
     <div className="h-screen flex flex-col overflow-hidden">
       <header className="flex items-center gap-2 px-4 py-3 border-b border-(--line) bg-(--panel)">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
+        <div className="search relative flex-1 min-w-0 flex items-center gap-2">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
           <circle cx="10" cy="10" r="6.5" />
           <path d="M15 15l5.5 5.5" />
         </svg>
-        <div className="relative flex-1 min-w-0">
+        <div className="flex-1 min-w-0">
           <input
             ref={input}
             autoFocus
@@ -525,6 +526,7 @@ export default function App() {
             <Suggestions query={query} words={suggestions} onPick={(next) => { setQuery(next); setDropdown(false); input.current?.focus(); }} />
           )}
         </div>
+        </div>
         {query.trim() && (
           <button className="button" aria-pressed={isSaved} onClick={() => run('set_saved', { query: query.trim(), keep: !isSaved })}>
             {isSaved ? '★ Saved' : '☆ Save'}
@@ -537,7 +539,7 @@ export default function App() {
           <option value="name">Name</option>
         </select>
         <button
-          className={`button ${group ? 'primary' : ''}`}
+          className={`button ${group ? 'on' : ''}`}
           aria-pressed={group}
           title="Fold near-identical screenshots into one result"
           onClick={() => setting('group', String(!group))}
@@ -545,10 +547,10 @@ export default function App() {
           ≈ Group
         </button>
         <div className="flex">
-          <button className={`button rounded-r-none! ${grid ? '' : 'primary'}`} onClick={() => setting('view', 'list')}>List</button>
-          <button className={`button rounded-l-none! ${grid ? 'primary' : ''}`} onClick={() => setting('view', 'grid')}>Grid</button>
+          <button className={`button rounded-r-none! ${grid ? '' : 'on'}`} aria-pressed={!grid} onClick={() => setting('view', 'list')}>List</button>
+          <button className={`button rounded-l-none! ${grid ? 'on' : ''}`} aria-pressed={grid} onClick={() => setting('view', 'grid')}>Grid</button>
         </div>
-        <button className={`button ${showSettings ? 'primary' : ''}`} onClick={() => setShowSettings((v) => !v)}>⚙ Settings</button>
+        <button className={`button ${showSettings ? 'on' : ''}`} aria-pressed={showSettings} onClick={() => setShowSettings((v) => !v)}>⚙ Settings</button>
       </header>
 
       {(error || status?.problem) && (
@@ -596,7 +598,7 @@ export default function App() {
               ))}
               <FilterBar query={query} onChange={(next) => { setQuery(next); input.current?.focus(); }} />
               {scope.folder && (
-                <button className="rounded-full bg-(--accent) text-white px-2.5 py-0.5 cursor-pointer" onClick={() => setScope({ ...scope, folder: null })}>
+                <button className="on rounded-full px-2.5 py-0.5 cursor-pointer" onClick={() => setScope({ ...scope, folder: null })}>
                   {tilde(scope.folder)} ×
                 </button>
               )}
@@ -605,7 +607,7 @@ export default function App() {
                   aria-pressed={lookalikes !== 'off'}
                   title="Also list pictures that look like the words you typed, below the files that contain them"
                   onClick={() => setLookalikes(lookalikes === 'off' ? 'on' : 'off')}
-                  className={`rounded-md border border-(--line) px-2 py-0.5 cursor-pointer ${lookalikes !== 'off' ? 'bg-(--accent) text-white' : ''}`}
+                  className={`rounded-md border border-(--line) px-2 py-0.5 cursor-pointer ${lookalikes !== 'off' ? 'on' : ''}`}
                 >
                   Look-alike pictures
                 </button>
@@ -614,7 +616,7 @@ export default function App() {
                     Relevance
                     <span className="flex rounded-md overflow-hidden border border-(--line)">
                       {[[0, 'Any'], [40, 'Good'], [70, 'Strong']].map(([value, label]) => (
-                        <button key={value} title={value ? `${value}% or more of the best result` : 'Show everything'} aria-pressed={minScore === value} onClick={() => setMinScore(Number(value))} className={`px-2 py-0.5 cursor-pointer ${minScore === value ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
+                        <button key={value} title={value ? `${value}% or more of the best result` : 'Show everything'} aria-pressed={minScore === value} onClick={() => setMinScore(Number(value))} className={`px-2 py-0.5 cursor-pointer ${minScore === value ? 'on' : ''}`}>{label}</button>
                       ))}
                     </span>
                     {hidden > 0 && (
@@ -632,7 +634,7 @@ export default function App() {
                 ) : (
                   <span className="flex rounded-md overflow-hidden border border-(--line)">
                     {[['compact', 'S'], ['comfortable', 'M'], ['large', 'L']].map(([id, label]) => (
-                      <button key={id} title={`${id} results`} aria-pressed={density === id} onClick={() => setDensity(id)} className={`px-2 py-0.5 cursor-pointer ${density === id ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
+                      <button key={id} title={`${id} results`} aria-pressed={density === id} onClick={() => setDensity(id)} className={`px-2 py-0.5 cursor-pointer ${density === id ? 'on' : ''}`}>{label}</button>
                     ))}
                   </span>
                 )}
@@ -656,7 +658,7 @@ export default function App() {
                   <>
                     <span className="flex rounded-md overflow-hidden border border-(--line)" title="How the words combine">
                       {[['all', 'All words'], ['any', 'Any word'], ['phrase', 'Exact phrase']].map(([id, label]) => (
-                        <button key={id} aria-pressed={mode === id} onClick={() => setMode(id)} className={`px-2 py-0.5 cursor-pointer ${mode === id ? 'bg-(--accent) text-white' : ''}`}>{label}</button>
+                        <button key={id} aria-pressed={mode === id} onClick={() => setMode(id)} className={`px-2 py-0.5 cursor-pointer ${mode === id ? 'on' : ''}`}>{label}</button>
                       ))}
                     </span>
                     <span className="text-(--dim)">
@@ -731,7 +733,7 @@ export default function App() {
                                 )}
                                 {item.similar > 0 && <div className="truncate text-[11px] text-(--accent)">+{item.similar} near-identical</div>}
                                 {item.via && <div className="truncate text-[11px] text-(--accent)">{item.via === 'looks like it' ? 'Looks like your words' : `${item.sense ? 'by meaning' : 'similar word'}: ${item.via}`}</div>}
-                                <div className="truncate text-[11px] text-(--dim) opacity-80">{shortDate(item.modified)} · {folderName(item.path)}</div>
+                                <div title={folderName(item.path)} className="truncate text-[11px] text-(--dim)">{shortDate(item.modified)} · {shortFolder(item.path)}</div>
                               </div>
                             </div>
                             {density !== 'compact' && item.kind !== 'text' && (

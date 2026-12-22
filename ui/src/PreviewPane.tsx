@@ -125,7 +125,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
           </div>
         )}
         {preview.kind === 'pdf' && preview.page_count > 1 && (
-          <button className={`button ${strip === 'on' ? 'primary' : ''}`} aria-pressed={strip === 'on'} onClick={() => setStrip(strip === 'on' ? 'off' : 'on')}>Pages</button>
+          <button className={`button ${strip === 'on' ? 'on' : ''}`} aria-pressed={strip === 'on'} onClick={() => setStrip(strip === 'on' ? 'off' : 'on')}>Pages</button>
         )}
         {onBack && <button className="button" onClick={onBack}>‹ Grid</button>}
         {result && result.of > 1 && (
@@ -144,14 +144,14 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
         )}
         {preview.image && (
           <div className="flex items-center gap-1">
-            <button className={`button ${fit === 'width' ? 'primary' : ''}`} onClick={() => setFit('width')}>Width</button>
-            <button className={`button ${fit === 'height' ? 'primary' : ''}`} onClick={() => setFit('height')}>Height</button>
+            <button className={`button ${fit === 'width' ? 'on' : ''}`} aria-pressed={fit === 'width'} onClick={() => setFit('width')}>Width</button>
+            <button className={`button ${fit === 'height' ? 'on' : ''}`} aria-pressed={fit === 'height'} onClick={() => setFit('height')}>Height</button>
             <button className="button" aria-label="Zoom out" onClick={() => zoom(0.8)}>−</button>
-            <button className={`button ${fit === 'percent' ? 'primary' : ''}`} onClick={() => { setPercent(100); setFit('percent'); }}>
+            <button className={`button ${fit === 'percent' ? 'on' : ''}`} aria-pressed={fit === 'percent'} onClick={() => { setPercent(100); setFit('percent'); }}>
               {fit === 'percent' ? `${percent}%` : '100%'}
             </button>
             <button className="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
-            <button className={`button ${tool === 'pan' ? 'primary' : ''}`} aria-pressed={tool === 'pan'} title="Hand tool: drag the picture. The middle mouse button does this too." onClick={() => setTool(tool === 'pan' ? 'select' : 'pan')}>✋ Pan</button>
+            <button className={`button ${tool === 'pan' ? 'on' : ''}`} aria-pressed={tool === 'pan'} title="Hand tool: drag the picture. The middle mouse button does this too." onClick={() => setTool(tool === 'pan' ? 'select' : 'pan')}>✋ Pan</button>
           </div>
         )}
         <Menu label={copied ? 'Copied' : 'Copy'}>

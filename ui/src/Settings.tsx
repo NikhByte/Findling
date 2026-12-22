@@ -111,7 +111,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
         <Section title="Text in pictures">
           <div className="flex gap-2">
             {[['screenshots', 'Screenshots only'], ['all', 'All pictures']].map(([id, label]) => (
-              <button key={id} className={`button ${(settings.photos ?? 'screenshots') === id ? 'primary' : ''}`} onClick={() => onSetting('photos', id)}>{label}</button>
+              <button key={id} className={`button ${(settings.photos ?? 'screenshots') === id ? 'on' : ''}`} aria-pressed={(settings.photos ?? 'screenshots') === id} onClick={() => onSetting('photos', id)}>{label}</button>
             ))}
           </div>
           <p className="text-(--dim)">
@@ -142,7 +142,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
         <Section title="Reading speed">
           <div className="flex gap-2">
             {[['gentle', 'Gentle'], ['normal', 'Normal'], ['fast', 'Fast']].map(([id, label]) => (
-              <button key={id} className={`button ${(settings.speed ?? 'normal') === id ? 'primary' : ''}`} onClick={() => onSetting('speed', id)}>{label}</button>
+              <button key={id} className={`button ${(settings.speed ?? 'normal') === id ? 'on' : ''}`} aria-pressed={(settings.speed ?? 'normal') === id} onClick={() => onSetting('speed', id)}>{label}</button>
             ))}
           </div>
           <p className="text-(--dim)">Gentle uses about half your processor while reading, so the laptop stays quiet. Fast uses all it can. New files are noticed within moments either way.</p>
@@ -151,7 +151,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
         <Section title="Appearance">
           <div className="flex gap-2">
             {['system', 'light', 'dark'].map((t) => (
-              <button key={t} className={`button capitalize ${theme === t ? 'primary' : ''}`} onClick={() => onSetting('theme', t)}>{t}</button>
+              <button key={t} className={`button capitalize ${theme === t ? 'on' : ''}`} aria-pressed={theme === t} onClick={() => onSetting('theme', t)}>{t}</button>
             ))}
           </div>
         </Section>

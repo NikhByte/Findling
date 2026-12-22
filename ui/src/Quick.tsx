@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEffect, useRef, useState } from 'react';
-import { fileName, folderName, type Card, type Overview } from './api';
+import { fileName, folderName, shortFolder, type Card, type Overview } from './api';
 import { Highlight } from './Highlight';
 
 const BADGE = { text: 'TXT', pdf: 'PDF', image: 'IMG' };
@@ -104,7 +104,7 @@ export default function Quick() {
               <div className="min-w-0 flex-1">
                 <div className="truncate text-sm font-medium"><Highlight text={fileName(item.path)} words={item.terms} /></div>
                 <div className="truncate text-xs text-(--dim)"><Highlight text={item.snippet} words={item.terms} /></div>
-                <div className="truncate text-[11px] text-(--dim) opacity-80">{folderName(item.path)}</div>
+                <div className="truncate text-[11px] text-(--dim)">{shortFolder(item.path)}</div>
               </div>
             </button>
           </li>

@@ -24,7 +24,7 @@ export function Menu({ label, children, stay = false, active = false, left = fal
   }, [open]);
   return (
     <div ref={box} className="relative">
-      <button className={`button ${active ? 'primary' : ''}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{label} ▾</button>
+      <button className={`button ${active ? 'on' : ''}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{label} ▾</button>
       {open && (
         <div role="menu" className={`absolute ${left ? 'left-0' : 'right-0'} top-full mt-1 z-20 min-w-44 rounded-lg border border-(--line) bg-(--panel) p-1 shadow-xl flex flex-col`} onClick={stay ? undefined : () => setOpen(false)}>
           {typeof children === 'function' ? children(() => setOpen(false)) : children}
