@@ -807,3 +807,138 @@ fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start()
     assert_eq!(index.slow_count().unwrap(), 1, "a slow file stays skipped until it changes");
     assert_eq!(index.counts().unwrap().failed, 0, "the broken file was read again, and this time it worked");
 }
+
+fn number(index: &Index, sql: &str) -> i64 {
+    index.db.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn reading_the_same_text_again_does_not_grow_the_search_index() {
+    let (_tmp, docs, mut index) = setup();
+    for n in 0..30 {
+        fs::write(docs.join(format!("note{n}.txt")), format!("rhubarb crumble number {n} ").repeat(50)).unwrap();
+    }
+    refresh(&mut index);
+    let pieces = |index: &Index| (number(index, "SELECT count(*) FROM texts_data"), number(index, "SELECT sum(length(block)) FROM texts_data"));
+    let before = pieces(&index);
+    index.reread_all().unwrap();
+    assert_eq!(refresh(&mut index).updated, 30);
+    assert_eq!(pieces(&index), before, "the text is the same, so nothing is written to the search index");
+    assert_eq!(index.setting(TIDY_COUNT).unwrap().as_deref(), Some("0"));
+    assert_eq!(refresh(&mut index).unchanged, 30, "the new time and size are remembered");
+    // A changed text is still replaced.
+    fs::write(docs.join("note3.txt"), "a quite different gooseberry").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "gooseberry"), ["note3.txt"]);
+    assert_eq!(names(&index, "rhubarb").len(), 29);
+}
+
+#[test]
+fn tidying_gives_space_back_by_itself_and_can_be_interrupted() {
+    let (tmp, docs, mut index) = setup();
+    let text = |n: usize| (0..60).map(|w| format!("word{} ", n * 7919 + w * 31)).collect::<String>() + "rhubarb";
+    for n in 0..TIDY_AFTER as usize + 100 {
+        fs::write(docs.join(format!("note{n}.txt")), text(n)).unwrap();
+    }
+    refresh(&mut index);
+    assert!(!index.needs_tidy().unwrap(), "nothing was removed yet");
+    for n in 0..TIDY_AFTER as usize {
+        fs::remove_file(docs.join(format!("note{n}.txt"))).unwrap();
+    }
+    refresh(&mut index);
+    assert!(index.needs_tidy().unwrap());
+    let found = names(&index, "rhubarb");
+    let (before, _) = index.sizes().unwrap();
+    // One step at a time, so it is stopped at every point there is.
+    let mut calls = 0;
+    loop {
+        let finished = index.tidy(&mut || false).unwrap();
+        assert_eq!(names(&index, "rhubarb"), found, "searching works in between");
+        calls += 1;
+        if finished {
+            break;
+        }
+        assert!(index.needs_tidy().unwrap(), "a stopped tidying is taken up again");
+        assert!(calls < 1000, "it must come to an end");
+    }
+    assert!(calls > 2, "it stops when asked to");
+    let (after, free) = index.sizes().unwrap();
+    assert!(after * 2 < before, "most files are gone, so most of the space is too: {before} to {after}");
+    assert_eq!(free, 0);
+    assert_eq!(names(&index, "rhubarb"), found);
+    assert!(!index.needs_tidy().unwrap());
+    index.db.execute_batch("INSERT INTO texts(texts) VALUES ('integrity-check')").unwrap();
+    drop(index);
+    assert_eq!(Index::open(&tmp.path().join("db/index.db")).unwrap().count().unwrap(), 100);
+}
+
+#[test]
+fn an_index_from_an_older_version_is_only_tidied_after_shrink() {
+    let (_tmp, docs, mut index) = setup();
+    index.db.execute("DELETE FROM settings WHERE key = ?1", [TIDY_COUNT]).unwrap();
+    for n in 0..TIDY_AFTER as usize + 1 {
+        fs::write(docs.join(format!("n{n}.txt")), "x").unwrap();
+    }
+    refresh(&mut index);
+    fs::remove_dir_all(&docs).unwrap();
+    fs::create_dir(&docs).unwrap();
+    refresh(&mut index);
+    assert!(!index.needs_tidy().unwrap());
+    index.shrink(false, None).unwrap();
+    assert_eq!(index.setting(TIDY_COUNT).unwrap().as_deref(), Some("0"), "from now on removals are counted");
+}
+
+#[test]
+fn a_removed_picture_takes_its_vector_with_it_and_a_kept_one_does_not_lose_it() {
+    let (_tmp, docs, mut index) = setup();
+    let path = docs.join("a.png");
+    let item = |old| Pending { path: path.to_str().unwrap().into(), kind: Kind::Image, mtime: 1, size: 1, old };
+    index.store(&item(None), &extract::Extracted::default(), 0, Some("one")).unwrap();
+    let vectors = |index: &Index| number(index, "SELECT count(*) FROM image_vecs");
+    index.db.execute("INSERT INTO image_vecs (id, vec) VALUES (1, x'01')", []).unwrap();
+    index.store(&item(Some(1)), &extract::Extracted::default(), 0, Some("one")).unwrap();
+    assert_eq!(vectors(&index), 1, "the same picture read again keeps what was learned about it");
+    index.store(&item(Some(1)), &extract::Extracted::default(), 0, Some("two")).unwrap();
+    assert_eq!(vectors(&index), 0, "a changed picture is looked at again");
+    index.db.execute("INSERT INTO image_vecs (id, vec) VALUES (1, x'01')", []).unwrap();
+    index.delete(1).unwrap();
+    assert_eq!(vectors(&index), 0, "the next file may get the same number");
+    index.db.execute("INSERT INTO image_vecs (id, vec) VALUES (1, x'01')", []).unwrap();
+    let revision = |index: &Index| index.setting("picture_revision").unwrap().unwrap().parse::<i64>().unwrap();
+    let before = revision(&index);
+    index.clear().unwrap();
+    assert_eq!(vectors(&index), 0);
+    assert!(revision(&index) > before, "a loaded copy of the vectors must notice");
+}
+
+#[test]
+fn shrink_forgets_only_words_that_are_in_no_file() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "gooseberry crumble").unwrap();
+    fs::write(docs.join("b.txt"), "rhubarb crumble").unwrap();
+    refresh(&mut index);
+    fs::remove_file(docs.join("b.txt")).unwrap();
+    refresh(&mut index);
+    assert_eq!(index.shrink(false, None).unwrap().words_removed, 1);
+    assert_eq!(index.suggest("goo", 5).unwrap(), ["gooseberry"]);
+    assert_eq!(index.suggest("cru", 5).unwrap(), ["crumble"]);
+    assert!(index.suggest("rhu", 5).unwrap().is_empty());
+}
+
+#[test]
+fn emptying_the_index_gives_its_space_back() {
+    let (_tmp, docs, mut index) = setup();
+    for n in 0..20u64 {
+        let text: String = (0..30_000u64).map(|w| format!("{:x} ", (n * 1_000_003 + w) * 7919 % 1_000_000_007)).collect();
+        fs::write(docs.join(format!("n{n}.txt")), text).unwrap();
+    }
+    refresh(&mut index);
+    let (before, _) = index.sizes().unwrap();
+    index.clear().unwrap();
+    assert!(index.needs_tidy().unwrap());
+    assert!(index.tidy(&mut || true).unwrap());
+    let (after, free) = index.sizes().unwrap();
+    assert!(after * 10 < before && free == 0, "{before} to {after}, {free} free");
+    assert!(!index.needs_tidy().unwrap());
+    assert_eq!(refresh(&mut index).added, 20, "and everything can be read again");
+}

@@ -45,7 +45,8 @@ pub struct Clip {
 
 #[derive(Default)]
 struct Cache {
-    built_from: i64,
+    /// How many vectors there were, and the count of changes to them so far.
+    built_from: (i64, i64),
     size: usize,
     ids: Vec<i64>,
     vectors: Vec<i8>,
@@ -163,7 +164,11 @@ impl Clip {
                 .and_then(|image| self.embed_image(&image).ok())
                 .map(|v| crate::meaning::quantise(&v))
                 .unwrap_or_default();
-            db.execute("INSERT OR REPLACE INTO image_vecs (id, vec) VALUES (?1, ?2)", params![id, vector])?;
+            // Only while the file is still there: it may have been removed meanwhile, and its number given away.
+            db.execute(
+                "INSERT OR REPLACE INTO image_vecs (id, vec) SELECT id, ?2 FROM files WHERE id = ?1 AND path = ?3",
+                params![id, vector, path],
+            )?;
         }
         self.pending(db)
     }
@@ -178,8 +183,13 @@ impl Clip {
     /// Every stored picture with its score for the words, best first, before any cut-off.
     pub fn look_like_all(&self, db: &Connection, words: &str) -> Result<Vec<(i64, f32)>> {
         let mut cache = self.cache.lock().map_err(|_| anyhow!("the picture cache lock was poisoned"))?;
-        let stored: i64 = db.query_row("SELECT count(*) FROM image_vecs", [], |r| r.get(0))?;
-        if stored == 0 {
+        let stored: (i64, i64) =
+            db.query_row(
+                "SELECT count(*), (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'picture_revision') FROM image_vecs",
+                [],
+                |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+            )?;
+        if stored.0 == 0 {
             return Ok(Vec::new());
         }
         if cache.built_from != stored {

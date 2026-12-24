@@ -145,7 +145,16 @@ impl Index {
 
     /// Empties the index. Added folders and settings stay.
     pub fn clear(&mut self) -> Result<()> {
-        self.db.execute_batch("BEGIN; DELETE FROM texts; DELETE FROM files; DELETE FROM vocab; COMMIT;")?;
+        // Dropping the search index frees its pages at once. Deleting its rows would add a note for each of them
+        // and make the file larger. Picture vectors go too, because file numbers start again from one.
+        let tx = self.db.transaction()?;
+        tx.execute_batch(&format!(
+            "DROP TABLE texts; {}; DELETE FROM files; DELETE FROM vocab; DELETE FROM image_vecs;
+             UPDATE settings SET value = '0' WHERE key = '{}';",
+            crate::TEXTS,
+            crate::TIDY_COUNT
+        ))?;
+        tx.commit()?;
         Ok(())
     }
 

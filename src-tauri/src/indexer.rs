@@ -31,7 +31,7 @@ pub struct Status {
     /// The pause switch is on, whatever the battery is doing.
     pub user_paused: bool,
     /// What is happening now: "looking" (walking the folders), "reading", "pictures" (learning what pictures show),
-    /// "paused" or "idle".
+    /// "tidying" (keeping the index small), "paused" or "idle".
     pub state: String,
     /// Seconds spent on the current file, or on the current step when it is not a file.
     pub secs: u64,
@@ -294,6 +294,21 @@ impl Indexer {
                                 std::thread::sleep(Duration::from_millis(100));
                             }
                         }
+                    }
+                    // Once many files were removed or re-read, the index is joined up again in short steps.
+                    let may_tidy = || !worker.restart.load(Ordering::SeqCst) && !memory_full.load(Ordering::SeqCst) && !is_paused();
+                    if may_tidy() && index.needs_tidy()? {
+                        {
+                            let mut status = worker.status.lock().unwrap();
+                            status.indexing = false;
+                            status.state = "tidying".into();
+                        }
+                        *worker.phase.lock().unwrap() = Some(Instant::now());
+                        index.tidy(&mut || {
+                            // Leaves room between steps for a save from the window.
+                            std::thread::sleep(Duration::from_millis(if rest > 0.0 { 50 } else { 15 }));
+                            may_tidy()
+                        })?;
                     }
                     Ok(report.problem)
                 });

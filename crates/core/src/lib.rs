@@ -60,6 +60,26 @@ pub struct ShrinkReport {
     pub after: u64,
     /// Word meanings that were forgotten.
     pub meaning_removed: usize,
+    /// Words that no longer occur in any file, dropped from the list used for suggestions and near matches.
+    pub words_removed: usize,
+}
+
+/// The search index. Three-letter pieces, so any part of a word is found.
+const TEXTS: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS texts USING fts5(body, tokenize = 'trigram')";
+
+/// Search index pages joined per step while tidying, and free pages handed back per step. Small enough that a
+/// step takes a fraction of a second and a search or a save never waits long.
+const TIDY_MERGE_PAGES: i64 = 500;
+const TIDY_FREE_PAGES: i64 = 2000;
+/// Tidying starts once this many texts were removed or replaced, and they are at least a fifth of the files.
+const TIDY_AFTER: i64 = 500;
+/// The setting that counts them. It exists from the start in a new index; an older one gets it from `shrink`.
+const TIDY_COUNT: &str = "tidy_removed";
+
+/// Notes that a text left the search index, which leaves waste behind until the next tidying.
+fn count_removed(db: &Connection) -> Result<()> {
+    db.prepare_cached("UPDATE settings SET value = CAST(value AS INTEGER) + 1 WHERE key = ?1")?.execute([TIDY_COUNT])?;
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -293,7 +313,13 @@ impl Index {
         }
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
-        db.execute_batch(
+        let fresh = db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))? == 0;
+        if fresh {
+            // Lets free pages go back to the disk a few at a time. Only possible before the first table exists;
+            // `shrink` turns it on for an older index.
+            db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
+        }
+        db.execute_batch(&format!(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS roots (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS files (
@@ -307,14 +333,17 @@ impl Index {
                  thumb BLOB,
                  hash TEXT
              );
-             CREATE VIRTUAL TABLE IF NOT EXISTS texts USING fts5(body, tokenize = 'trigram');
+             {TEXTS};
              CREATE TABLE IF NOT EXISTS saved (query TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS excluded (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS image_vecs (id INTEGER PRIMARY KEY, vec BLOB NOT NULL);",
-        )?;
+        ))?;
+        if fresh {
+            db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, '0')", [TIDY_COUNT])?;
+        }
         let read_limit = std::env::var("FINDLING_READ_LIMIT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -328,8 +357,31 @@ impl Index {
         if !has_hash {
             index.db.execute("ALTER TABLE files ADD COLUMN hash TEXT", [])?;
         }
+        index.watch_picture_vectors()?;
         index.upgrade()?;
         Ok(index)
+    }
+
+    /// Counts every change to the picture vectors, whoever makes it, so a loaded copy of them knows when it is old.
+    fn watch_picture_vectors(&mut self) -> Result<()> {
+        let there = |db: &Connection| db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'image_vecs_removed'")?.exists([]);
+        if there(&self.db)? {
+            return Ok(());
+        }
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !there(&tx)? {
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('picture_revision', '0');
+                 CREATE TRIGGER image_vecs_added AFTER INSERT ON image_vecs BEGIN
+                     UPDATE settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'picture_revision';
+                 END;
+                 CREATE TRIGGER image_vecs_removed AFTER DELETE ON image_vecs BEGIN
+                     UPDATE settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'picture_revision';
+                 END;",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// An index made by 0.1 has no word list yet. Build it from the stored text, once.
@@ -565,11 +617,95 @@ impl Index {
         let meaning_removed = if drop_meaning { self.db.execute("DELETE FROM word_vecs", [])? } else { 0 };
         // Joins every piece of the search index into one and drops what deleted files left behind.
         self.db.execute("INSERT INTO texts(texts) VALUES ('optimize')", [])?;
+        let words_removed = self.forget_unused_words()?;
+        self.db.execute("DELETE FROM image_vecs WHERE id NOT IN (SELECT id FROM files)", [])?;
         self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        self.db.execute_batch("VACUUM")?;
+        // From here on, `tidy` can hand free pages back without another full rewrite.
+        self.db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM")?;
+        self.set_setting(TIDY_COUNT, "0")?;
         self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         let (after, _) = self.sizes()?;
-        Ok(ShrinkReport { before, after, meaning_removed })
+        Ok(ShrinkReport { before, after, meaning_removed, words_removed })
+    }
+
+    /// Drops words from the word list that are in none of the stored texts any more.
+    fn forget_unused_words(&mut self) -> Result<usize> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut unused: HashSet<String> =
+            tx.prepare("SELECT word FROM vocab")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        {
+            let mut bodies = tx.prepare("SELECT body FROM texts")?;
+            let mut rows = bodies.query([])?;
+            while let Some(row) = rows.next()? {
+                for word in query::vocabulary(&row.get::<_, String>(0)?) {
+                    unused.remove(&word);
+                }
+            }
+            let mut delete = tx.prepare("DELETE FROM vocab WHERE word = ?1")?;
+            for word in &unused {
+                delete.execute([word])?;
+            }
+        }
+        tx.commit()?;
+        Ok(unused.len())
+    }
+
+    /// Whether enough texts were removed or replaced, or enough of the file is unused, to make tidying worth it.
+    pub fn needs_tidy(&self) -> Result<bool> {
+        Ok(self.has_leftovers()? || self.has_spare_pages()?)
+    }
+
+    /// At least a fifth of the file is unused, and it can be handed back in steps.
+    fn has_spare_pages(&self) -> Result<bool> {
+        let pragma = |name: &str| self.db.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0));
+        let free = pragma("freelist_count")?;
+        Ok(pragma("auto_vacuum")? == 2 && free >= TIDY_FREE_PAGES && free * 5 >= pragma("page_count")?)
+    }
+
+    fn has_leftovers(&self) -> Result<bool> {
+        let removed = self.setting(TIDY_COUNT)?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        Ok(removed >= TIDY_AFTER.max(self.count()? as i64 / 5))
+    }
+
+    /// Keeps the index from growing back, in short steps while everything stays usable: joins the pieces of the
+    /// search index, which drops what removed files left behind, then hands the free pages back to the disk.
+    /// `go_on` is asked after every step; stopping is harmless, and the next call carries on. Returns whether it finished.
+    ///
+    /// An index from before this existed is left alone until `shrink` has run on it once.
+    pub fn tidy(&mut self, go_on: &mut dyn FnMut() -> bool) -> Result<bool> {
+        if !self.needs_tidy()? {
+            return Ok(true);
+        }
+        while self.has_leftovers()? {
+            let changes = self.db.total_changes();
+            // A negative number joins all pieces, not only those of similar size.
+            self.db.execute("INSERT INTO texts(texts, rank) VALUES ('merge', ?1)", [-TIDY_MERGE_PAGES])?;
+            // The command itself counts as one change, so fewer than two means there was nothing left to join.
+            if self.db.total_changes() - changes < 2 {
+                break;
+            }
+            // Asked after each step, never before: every call gets something done, however often it is stopped.
+            if !go_on() {
+                return Ok(false);
+            }
+        }
+        loop {
+            let free: i64 = self.db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            let gives_back: i64 = self.db.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+            if free == 0 || gives_back != 2 {
+                break;
+            }
+            let mut step = self.db.prepare(&format!("PRAGMA incremental_vacuum({TIDY_FREE_PAGES})"))?;
+            let mut rows = step.query([])?;
+            while rows.next()?.is_some() {}
+            if !go_on() {
+                return Ok(false);
+            }
+        }
+        // Only now, so that a tidying stopped at any point is taken up again.
+        self.set_setting(TIDY_COUNT, "0")?;
+        self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(true)
     }
 
     /// Files skipped because reading them took too long.
@@ -747,10 +883,31 @@ impl Index {
 
     fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: i64, hash: Option<&str>) -> Result<()> {
         let pages = serde_json::to_string(&data.pages)?;
-        let tx = self.db.transaction()?;
+        // The file name is searchable too.
+        let name = Path::new(&item.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let body = format!("{name}\n{}", data.body);
+        // The write turn is taken before the first look, or a save from the window in between would make this fail.
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(id) = item.old {
+            let old_hash: Option<String> = tx.query_row("SELECT hash FROM files WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+            if hash.is_none() || old_hash.as_deref() != hash {
+                // What the picture shows may have changed, so it is looked at again.
+                tx.execute("DELETE FROM image_vecs WHERE id = ?1", [id])?;
+            }
+            let old_body: Option<String> = tx.query_row("SELECT body FROM texts WHERE rowid = ?1", [id], |r| r.get(0)).optional()?;
+            if old_body.as_deref() == Some(body.as_str()) {
+                // Read again with the same outcome: the search index needs no change, and so does not grow.
+                tx.execute(
+                    "UPDATE files SET path = ?2, kind = ?3, mtime = ?4, size = ?5, failed = ?6, pages = ?7, thumb = ?8, hash = ?9
+                     WHERE id = ?1",
+                    params![id, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash],
+                )?;
+                tx.commit()?;
+                return Ok(());
+            }
             tx.execute("DELETE FROM texts WHERE rowid = ?1", [id])?;
             tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
+            count_removed(&tx)?;
         }
         // An updated file keeps its id, so an open window still points at it.
         tx.execute(
@@ -758,13 +915,8 @@ impl Index {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![item.old, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash],
         )?;
-        // The file name is searchable too.
-        let name = Path::new(&item.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         let id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO texts (rowid, body) VALUES (?1, ?2)",
-            params![id, format!("{name}\n{}", data.body)],
-        )?;
+        tx.execute("INSERT INTO texts (rowid, body) VALUES (?1, ?2)", params![id, body])?;
         add_words(&tx, &data.body)?;
         tx.commit()?;
         Ok(())
@@ -807,6 +959,9 @@ impl Index {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM texts WHERE rowid = ?1", [id])?;
         tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
+        // A later file can get the same number, and must not inherit what this picture showed.
+        tx.execute("DELETE FROM image_vecs WHERE id = ?1", [id])?;
+        count_removed(&tx)?;
         tx.commit()?;
         Ok(())
     }

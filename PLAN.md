@@ -146,6 +146,19 @@ a note on privacy (nothing leaves the machine).
 
 Order: A, B, C, D, E, F. Each ends in an installed build.
 
+### Smaller index (built)
+
+Measured on a copy of a real index with 27,941 files: 3,180 MB became 309 MB, with the same files, the same
+stored text and the same exact matches. Nearly all of the waste came from files removed long ago: the search
+index keeps a note of each removed text until its pieces are joined, and the largest pieces were never joined.
+
+- "Shrink the index" also forgets words that are in no file any more, and picture data of removed files.
+- After that first shrink, or from the start in a new index, the background worker tidies up by itself once many
+  files were removed or changed: short steps, and searching keeps working.
+- Reading a file again with the same outcome no longer writes to the search index, and "Rebuild index" starts
+  from an empty search index instead of deleting row by row.
+- A changed or removed picture no longer leaves its old picture data behind.
+
 ### Later
 Windows and macOS builds, Word files, Hindi and other scripts, search by picture content.
 
