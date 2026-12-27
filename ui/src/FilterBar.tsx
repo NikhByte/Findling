@@ -16,6 +16,7 @@ export function FilterBar({ query, onChange }: Props) {
   const after = valueOf(query, 'after');
   const before = valueOf(query, 'before');
   const kind = valueOf(query, 'type');
+  const category = valueOf(query, 'is');
   const size = valueOf(query, 'size');
   const pages = valueOf(query, 'pages');
   const dates = ['date', 'after', 'before'];
@@ -43,6 +44,11 @@ export function FilterBar({ query, onChange }: Props) {
           </>
         )}
       </Menu>
+      <Menu left label="Category" active={!!category}>
+        {[['', 'All files'], ['screenshot', 'Screenshots'], ['camera', 'Camera'], ['whatsapp', 'WhatsApp'], ['receipt', 'Bills and receipts'], ['ticket', 'Tickets'], ['document', 'Documents'], ['download', 'Downloads']].map(([value, label]) => (
+          <MenuItem key={value} on={category === value} onClick={() => choose(['is'], value ? `is:${value}` : null)}>{label}</MenuItem>
+        ))}
+      </Menu>
       <Menu left label="Type" active={!!kind}>
         {[['', 'Everything'], ['image', 'Images'], ['pdf', 'PDFs'], ['text', 'Text']].map(([value, label]) => (
           <MenuItem key={value} on={kind === value} onClick={() => choose(['type'], value ? `type:${value}` : null)}>{label}</MenuItem>
@@ -69,7 +75,7 @@ export function FilterBar({ query, onChange }: Props) {
             className="px-2 py-1.5 flex gap-1.5"
             onSubmit={(e) => {
               e.preventDefault();
-              if (folder.trim()) onChange(setFilter(query, [], [`in:${folder.trim().replace(/\s+/g, '-')}`]));
+              if (folder.trim()) onChange(setFilter(query, [], [/\s/.test(folder.trim()) ? `in:"${folder.trim().replace(/"/g, '')}"` : `in:${folder.trim().replace(/"/g, '')}`]));
               setFolder('');
               close();
             }}

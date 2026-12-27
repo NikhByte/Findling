@@ -1,5 +1,6 @@
 //! What the search box understands: words, filters, related words and near misses.
 
+use crate::category::Category;
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 
 #[derive(Debug, Default, PartialEq)]
@@ -14,6 +15,7 @@ pub struct Query {
     pub near: Option<usize>,
     pub kind: Option<&'static str>,
     pub folders: Vec<String>,
+    pub category: Option<Category>,
     pub has_link: bool,
     pub has_email: bool,
     pub has_secret: bool,
@@ -47,12 +49,15 @@ fn tokens(input: &str) -> Vec<(String, bool)> {
     let mut found = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
+    // Inside in:"...", which is a folder whose name has spaces and not a phrase.
+    let mut folder = false;
     for c in input.chars() {
         match c {
             '"' if quoted => {
-                found.push((std::mem::take(&mut current), true));
-                quoted = false;
+                found.push((std::mem::take(&mut current), !folder));
+                (quoted, folder) = (false, false);
             }
+            '"' if current.eq_ignore_ascii_case("in:") => (quoted, folder) = (true, true),
             '"' => {
                 if !current.is_empty() {
                     found.push((std::mem::take(&mut current), false));
@@ -69,7 +74,7 @@ fn tokens(input: &str) -> Vec<(String, bool)> {
     }
     // A quote still open while typing counts as a phrase so far.
     if !current.is_empty() {
-        found.push((current, quoted));
+        found.push((current, quoted && !folder));
     }
     found
 }
@@ -135,6 +140,7 @@ fn parse_on(input: &str, today: NaiveDate) -> Query {
             "near" => query.near = value.parse().ok().filter(|n| *n > 0),
             "in" if !value.is_empty() => query.folders.push(value.to_owned()),
             "in" => {}
+            "is" => query.category = Category::of(value).or(query.category),
             "has" if value == "link" => query.has_link = true,
             "has" if value == "email" => query.has_email = true,
             "has" if value == "secret" => query.has_secret = true,

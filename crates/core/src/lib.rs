@@ -4,6 +4,8 @@ pub mod extract;
 pub mod info;
 pub mod library;
 pub mod mail;
+pub mod category;
+pub mod dupes;
 pub mod clip;
 pub mod meaning;
 pub mod ocr;
@@ -1177,7 +1179,8 @@ impl Index {
             if total > 0 && (if any { matched == 0 } else { matched < total }) {
                 continue;
             }
-            if query.exclude.iter().any(|x| lower.contains(x.as_str()))
+            if query.category.is_some_and(|c| !c.fits(&body))
+                || query.exclude.iter().any(|x| lower.contains(x.as_str()))
                 || query.near.is_some_and(|span| !terms.is_empty() && !query::within(&lower, &terms, span))
                 || (query.has_link && !query::contains_link(&body))
                 || (query.has_email && !query::contains_email(&body))
@@ -1261,6 +1264,9 @@ fn filters(query: &Query, scope: &Scope) -> (Vec<String>, Vec<Value>) {
         let escaped = folder.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
         clauses.push("files.path LIKE ? ESCAPE '\\'".to_owned());
         args.push(format!("%/{escaped}%/%").into());
+    }
+    if let Some(category) = query.category {
+        clauses.push(category.clause().to_owned());
     }
     for (bound, comparison) in [(query.from, ">="), (query.until, "<")] {
         if let Some(seconds) = bound {

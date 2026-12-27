@@ -9,6 +9,7 @@ export interface Scope {
 interface Props {
   overview: Overview;
   scope: Scope;
+  onDupes: () => void;
   onScope: (scope: Scope) => void;
   onAdd: (folders: boolean) => void;
   onAddPath: (path: string) => void;
@@ -24,7 +25,7 @@ const Row = ({ active, onClick, label, count, title }: { active: boolean; onClic
   </button>
 );
 
-export function Sidebar({ overview, scope, onScope, onAdd, onAddPath, onExclude, onRemoveRoot, onOpenFolder }: Props) {
+export function Sidebar({ overview, scope, onScope, onDupes, onAdd, onAddPath, onExclude, onRemoveRoot, onOpenFolder }: Props) {
   const [open, setOpen] = useState<Set<string>>(new Set());
   const { counts, folders, roots } = overview;
   const toggle = (path: string) =>
@@ -52,6 +53,7 @@ export function Sidebar({ overview, scope, onScope, onAdd, onAddPath, onExclude,
             <Row key={label} label={label} count={count} active={scope.kind === kind && (kind !== null || !scope.folder)} onClick={() => onScope({ kind, folder: kind ? scope.folder : null })} />
           ),
         )}
+        <button className="side-row w-full text-left cursor-pointer" onClick={onDupes}>Duplicates…</button>
       </div>
 
       <div>

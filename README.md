@@ -86,7 +86,7 @@ in front minimizes it. Bind `findling-app --quick` to a second key for the small
 | In the main window | Does |
 |---|---|
 | Ctrl or Shift click | Pick several results |
-| Ctrl+A (empty search box) | Pick all shown |
+| Ctrl+A | Select every matching file |
 | Space (empty search box), Ctrl+Space | Quick look at the selected file |
 | Tab | Complete the word being typed |
 | Ctrl+, | Settings |

@@ -1,22 +1,21 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
 
-const COLLECTIONS: [string, string][] = [
-  ['Receipts', 'receipt OR invoice OR payment OR order'],
-  ['Tickets', 'ticket OR boarding OR booking OR reservation'],
-  ['Chats', 'chat OR message OR whatsapp OR telegram'],
-  ['Documents', 'type:pdf'],
-  ['Screenshots', 'type:image'],
-];
+interface Collection { label: string; query: string; album: boolean; count: number }
+
+// Kept between visits, so coming back to the home band draws them at once.
+let kept: Collection[] = [];
+let askedAt = 0;
 
 const month = (key: string) => {
   const [year, m] = key.split('-').map(Number);
   return new Date(year, m - 1, 1).toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
 };
 
-/** The band shown before anything is typed: smart collections, and a timeline by month. */
+/** The band shown before anything is typed: categories, the user's own folders, and a timeline by month. */
 export function Home({ files, onQuery }: { files: number; onQuery: (query: string) => void }) {
   const [months, setMonths] = useState<[string, number][]>([]);
+  const [collections, setCollections] = useState<Collection[]>(kept);
 
   useEffect(() => {
     let stale = false;
@@ -28,15 +27,33 @@ export function Home({ files, onQuery }: { files: number; onQuery: (query: strin
     };
   }, [files]);
 
+  // Counting these looks at many texts, so while files are being read it is done only now and then.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      askedAt = Date.now();
+      invoke<Collection[]>('collections').then((found) => { kept = found; setCollections(found); }).catch(() => {});
+    }, askedAt ? Math.max(0, askedAt + 15_000 - Date.now()) : 0);
+    return () => window.clearTimeout(timer);
+  }, [files]);
+
   const chip = 'rounded-full border border-(--line) bg-(--panel) px-2.5 py-0.5 cursor-pointer hover:border-(--accent) whitespace-nowrap';
   return (
     <div className="px-3 py-2 border-b border-(--line) text-xs space-y-2" aria-label="Home">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-(--dim) w-16">Collections</span>
-        {COLLECTIONS.map(([name, query]) => (
-          <button key={name} className={chip} onClick={() => onQuery(query)}>{name}</button>
-        ))}
-      </div>
+      {[['Categories', false], ['Folders', true]].map(([title, album]) => {
+        const shown = collections.filter((c) => c.album === album);
+        return shown.length > 0 && (
+          <div key={String(title)} className="flex items-start gap-1.5">
+            <span className="text-(--dim) w-16 shrink-0 py-0.5">{title}</span>
+            <div className="flex flex-wrap gap-1.5">
+              {shown.map((c) => (
+                <button key={c.query} className={chip} onClick={() => onQuery(c.query)}>
+                  {c.label} <span className="text-(--dim) tabular-nums">{c.count.toLocaleString()}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
       {months.length > 0 && (
         <div className="flex items-center gap-1.5">
           <span className="text-(--dim) w-16 shrink-0">Timeline</span>

@@ -52,7 +52,7 @@ export interface Folder {
   has_children: boolean;
 }
 
-export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number; shrinking: boolean; memory_mb: number; memory_resets: number };
+export type Status = { indexing: boolean; done: number; total: number; current: string; problem: string | null; paused: boolean; on_battery: boolean; hot: boolean; temp: number | null; load: number | null; max_temp: number; max_load: number; user_paused: boolean; state: string; secs: number; finishing: boolean; limit_secs: number; slow_skipped: number; eta: number | null; meaning_ready: boolean; meaning_done: number; meaning_waiting: number; pictures_ready: boolean; pictures_waiting: number; shrinking: boolean; memory_mb: number; memory_resets: number };
 
 export interface Overview {
   roots: string[];
@@ -99,6 +99,8 @@ export const pausedText = (s: Status) =>
     ? `Pausing once it has finished ${s.current} (${s.secs} s so far)`
     : s.user_paused
       ? 'Reading is paused by you. Press Resume to carry on.'
+      : s.hot
+        ? 'Reading is paused while the processor is hot or busy. It carries on by itself.'
       : s.on_battery
         ? 'Reading is paused while on battery. Plug in, or turn off "Pause reading on battery" in Settings.'
         : 'Reading is paused';

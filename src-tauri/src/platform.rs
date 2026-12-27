@@ -110,6 +110,42 @@ pub fn release_memory() {
     }
 }
 
+/// The hottest reading of the processor's own sensor in °C. `None` where it cannot be told.
+pub fn cpu_temp() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let sensors = std::fs::read_dir("/sys/class/hwmon").ok()?.flatten().filter(|s| {
+            std::fs::read_to_string(s.path().join("name")).is_ok_and(|n| ["k10temp", "zenpower", "coretemp"].contains(&n.trim()))
+        });
+        sensors
+            .flat_map(|s| std::fs::read_dir(s.path()).into_iter().flatten().flatten())
+            .filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with("temp") && n.ends_with("_input")))
+            .filter_map(|f| std::fs::read_to_string(f.path()).ok()?.trim().parse::<f64>().ok())
+            .map(|milli| milli / 1000.0)
+            .reduce(f64::max)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// (busy, total) processor time of all cores since start-up; two readings give the load between them.
+pub fn cpu_times() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let fields: Vec<u64> = stat.lines().next()?.split_whitespace().skip(1).take(8).filter_map(|f| f.parse().ok()).collect();
+        let total: u64 = fields.iter().sum();
+        // The fourth and fifth fields are time spent idle and waiting for the disk.
+        Some((total - fields.get(3)? - fields.get(4)?, total))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// True while a laptop battery is being drained.
 pub fn on_battery() -> bool {
     #[cfg(target_os = "linux")]

@@ -180,7 +180,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
               </div>
             ))}
           </div>
-          <p className="text-(--dim)">Filters: type:image · type:pdf · type:text · in:folder · date:today · date:week · before:2026-03 · after:aug · has:link · has:email · has:secret · has:qr · {'size:>5mb'} · {'pages:>10'}</p>
+          <p className="text-(--dim)">Filters: is:screenshot · is:receipt · type:image · type:pdf · type:text · in:folder · date:today · date:week · before:2026-03 · after:aug · has:link · has:email · has:secret · has:qr · {'size:>5mb'} · {'pages:>10'}</p>
           <p className="text-(--dim)">Several words: all must match. "exact phrase" · a OR b · -excluded · near:3 (within 3 words of each other)</p>
         </Section>
 

@@ -1,8 +1,8 @@
 // The filter controls edit the search text, so typed and clicked filters are the same thing.
 
-const FILTER_KEYS = ['type', 'date', 'before', 'after', 'in', 'has', 'size', 'pages', 'near'];
+const FILTER_KEYS = ['type', 'date', 'before', 'after', 'in', 'is', 'has', 'size', 'pages', 'near'];
 
-export const tokens = (query: string) => query.match(/"[^"]*"|\S+/g) ?? [];
+export const tokens = (query: string) => query.match(/in:"[^"]*"?|"[^"]*"|\S+/gi) ?? [];
 
 const text = (list: string[]) => (list.length ? `${list.join(' ')} ` : '');
 

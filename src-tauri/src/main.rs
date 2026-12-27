@@ -57,6 +57,40 @@ struct Card {
     thumb: Option<String>,
 }
 
+/// One file of a whole selection: enough to copy, drag or trash it without loading its card.
+#[derive(Serialize)]
+struct Picked {
+    id: i64,
+    path: String,
+    score: Option<u8>,
+}
+
+/// Every file the search matches, not only the loaded ones. Look-alikes are listed one by one.
+#[tauri::command]
+async fn select_all(
+    query: String,
+    kind: Option<String>,
+    folder: Option<String>,
+    sort: String,
+    mode: String,
+    partial: bool,
+    lookalikes: Option<bool>,
+    indexer: State<'_, Indexer>,
+) -> Reply<Vec<Picked>> {
+    let hits = matches(query, kind, folder, sort, false, mode, partial, usize::MAX, lookalikes, &indexer)?;
+    let picked = hits.into_iter().map(|h| Picked { id: h.id, path: h.path, score: h.score }).collect();
+    // Thousands of thumbnails were read on the way; hand that memory back.
+    platform::release_memory();
+    Ok(picked)
+}
+
+#[tauri::command]
+async fn duplicates() -> Reply<Vec<findling_core::dupes::Group>> {
+    let groups = open_index()?.duplicates().map_err(fail);
+    platform::release_memory();
+    groups
+}
+
 #[tauri::command]
 async fn search(
     query: String,
@@ -70,34 +104,7 @@ async fn search(
     lookalikes: Option<bool>,
     indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Card>> {
-    let sort = match sort.as_str() {
-        "newest" => Sort::Newest,
-        "oldest" => Sort::Oldest,
-        "name" => Sort::Name,
-        _ => Sort::Best,
-    };
-    let mode = match mode.as_str() {
-        "any" => Mode::Any,
-        "phrase" => Mode::Phrase,
-        _ => Mode::All,
-    };
-    let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
-    let mut index = open_index()?;
-    // Meaning search is parked for a later version; see `indexer::MEANING_ENABLED`.
-    if crate::indexer::MEANING_ENABLED && index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
-        index.set_meaning(indexer.meaning());
-    }
-    let mut hits = index.search_in(&query, &scope, limit.min(5000)).map_err(fail)?;
-    // Pictures that look like the words, after the text matches. Only for plain words, never for an
-    // exact phrase, and only when the result bar's switch is on.
-    let plain = !query.contains(':') && !query.contains('"') && !query.contains('-') && query.trim().chars().count() >= 3;
-    if plain && lookalikes.unwrap_or(true) && !matches!(mode, Mode::Phrase) && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
-        if let Some(clip) = indexer.clip() {
-            index.set_clip(Some(clip));
-            let seen: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
-            hits.extend(index.pictures(&query).unwrap_or_default().into_iter().filter(|h| !seen.contains(&h.id)));
-        }
-    }
+    let hits = matches(query, kind, folder, sort, group, mode, partial, limit, lookalikes, &indexer)?;
     Ok(hits
         .into_iter()
         .map(|h| Card {
@@ -117,6 +124,50 @@ async fn search(
             thumb: h.thumb.map(|t| data_url("image/jpeg", &t)),
         })
         .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches(
+    query: String,
+    kind: Option<String>,
+    folder: Option<String>,
+    sort: String,
+    group: bool,
+    mode: String,
+    partial: bool,
+    limit: usize,
+    lookalikes: Option<bool>,
+    indexer: &Indexer,
+) -> Reply<Vec<findling_core::Hit>> {
+    let sort = match sort.as_str() {
+        "newest" => Sort::Newest,
+        "oldest" => Sort::Oldest,
+        "name" => Sort::Name,
+        _ => Sort::Best,
+    };
+    let mode = match mode.as_str() {
+        "any" => Mode::Any,
+        "phrase" => Mode::Phrase,
+        _ => Mode::All,
+    };
+    let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
+    let mut index = open_index()?;
+    // Meaning search is parked for a later version; see `indexer::MEANING_ENABLED`.
+    if crate::indexer::MEANING_ENABLED && index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
+        index.set_meaning(indexer.meaning());
+    }
+    let mut hits = index.search_in(&query, &scope, limit).map_err(fail)?;
+    // Pictures that look like the words, after the text matches. Only for plain words, never for an
+    // exact phrase, and only when the result bar's switch is on.
+    let plain = !query.contains(':') && !query.contains('"') && !query.contains('-') && query.trim().chars().count() >= 3;
+    if plain && lookalikes.unwrap_or(true) && !matches!(mode, Mode::Phrase) && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
+        if let Some(clip) = indexer.clip() {
+            index.set_clip(Some(clip));
+            let seen: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
+            hits.extend(index.pictures(&query).unwrap_or_default().into_iter().filter(|h| !seen.contains(&h.id)));
+        }
+    }
+    Ok(hits)
 }
 
 /// Links, emails, amounts, dates and reference numbers found in a file's text.
@@ -680,6 +731,44 @@ async fn suggest(prefix: String) -> Reply<Vec<String>> {
     open_index()?.suggest(&prefix, 6).map_err(fail)
 }
 
+/// Name and the `is:` search each one stands for, in the order they are shown.
+const COLLECTIONS: [(&str, &str); 7] = [
+    ("Screenshots", "screenshot"),
+    ("Camera", "camera"),
+    ("WhatsApp", "whatsapp"),
+    ("Bills and receipts", "receipt"),
+    ("Tickets", "ticket"),
+    ("Documents", "document"),
+    ("Downloads", "download"),
+];
+
+#[derive(Serialize)]
+struct Collection {
+    label: String,
+    query: String,
+    /// One of the user's own folders.
+    album: bool,
+    count: usize,
+}
+
+/// The categories that have something in them, then the user's own folders with the most files, for the home band.
+#[tauri::command]
+async fn collections() -> Reply<Vec<Collection>> {
+    let index = open_index()?;
+    let mut found = Vec::new();
+    for (label, key) in COLLECTIONS {
+        let category = findling_core::category::Category::of(key).ok_or("unknown collection")?;
+        let count = index.count_category(category).map_err(fail)?;
+        if count > 0 {
+            found.push(Collection { label: label.into(), query: format!("is:{key}"), album: false, count });
+        }
+    }
+    for (name, count) in index.albums(8, 20).map_err(fail)? {
+        found.push(Collection { query: format!("in:\"{name}\""), label: name, album: true, count });
+    }
+    Ok(found)
+}
+
 /// Files per month, newest first, for the home band.
 #[tauri::command]
 async fn timeline() -> Reply<Vec<(String, usize)>> {
@@ -805,7 +894,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, preview, info, suggest, timeline, hide_window, open_main, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, select_all, duplicates, preview, info, suggest, timeline, collections, hide_window, open_main, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())

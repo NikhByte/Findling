@@ -24,7 +24,6 @@ pub const MIN_SCORE: f32 = 0.26;
 pub const NEAR_BEST: f32 = 0.04;
 /// The score that counts as a very good match, for the label.
 pub const GOOD_SCORE: f32 = 0.33;
-pub const MAX_PICTURES: usize = 12;
 
 fn session(path: &Path) -> Result<Session> {
     // ONNX Runtime allows one environment per process, and the other models share it.
@@ -230,7 +229,6 @@ impl Clip {
         let mut scored = self.look_like_all(db, words)?;
         let best = scored.first().map_or(0.0, |s| s.1);
         scored.retain(|(_, s)| *s >= MIN_SCORE && *s >= best - NEAR_BEST);
-        scored.truncate(MAX_PICTURES);
         Ok(scored)
     }
 }

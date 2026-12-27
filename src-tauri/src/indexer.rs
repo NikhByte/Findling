@@ -28,6 +28,14 @@ pub struct Status {
     pub paused: bool,
     /// Reading is held back because the laptop is running on its battery.
     pub on_battery: bool,
+    /// Reading is held back because the processor is too hot or too busy.
+    pub hot: bool,
+    /// The processor's temperature in °C and its use in percent over the last half minute, where they can be told.
+    pub temp: Option<f64>,
+    pub load: Option<f64>,
+    /// Reading pauses above these.
+    pub max_temp: f64,
+    pub max_load: f64,
     /// The pause switch is on, whatever the battery is doing.
     pub user_paused: bool,
     /// What is happening now: "looking" (walking the folders), "reading", "pictures" (learning what pictures show),
@@ -75,9 +83,23 @@ fn memory_limit() -> u64 {
 /// Set while the index is being made smaller: nothing else may write to it.
 static MAINTENANCE: AtomicBool = AtomicBool::new(false);
 
-/// Paused by the user, by the wish to keep reading to when the charger is in, or for work on the index itself.
+/// Set while the processor is too hot or too busy for reading.
+static HOT: AtomicBool = AtomicBool::new(false);
+
+/// Reading pauses above either of these, and carries on once both are well below again, so it does not flicker.
+const HOT_C: f64 = 90.0;
+const COOL_C: f64 = 80.0;
+const BUSY: f64 = 85.0;
+const CALM: f64 = 70.0;
+
+fn too_hot(was: bool, temp: Option<f64>, load: Option<f64>) -> bool {
+    let (max_temp, max_load) = if was { (COOL_C, CALM) } else { (HOT_C, BUSY) };
+    temp.is_some_and(|t| t > max_temp) || load.is_some_and(|l| l > max_load)
+}
+
+/// Paused by the user, by heat or load, by the wish to keep reading to when the charger is in, or for work on the index itself.
 fn is_paused() -> bool {
-    if MAINTENANCE.load(Ordering::SeqCst) {
+    if MAINTENANCE.load(Ordering::SeqCst) || HOT.load(Ordering::SeqCst) {
         return true;
     }
     let on = |db: &std::path::Path, key: &str| findling_core::read_setting(db, key).map(|v| v.as_deref() == Some("true"));
@@ -120,8 +142,22 @@ impl Indexer {
         // is already running, and plugging in starts reading again without waiting for the next look.
         {
             let (watch, wake) = (indexer.clone(), indexer.wake.clone());
-            std::thread::spawn(move || loop {
+            std::thread::spawn(move || {
+            // Processor time at each of the last looks: the load is averaged over about half a minute.
+            let mut times: VecDeque<(u64, u64)> = VecDeque::new();
+            loop {
                 std::thread::sleep(Duration::from_secs(5));
+                times.extend(crate::platform::cpu_times());
+                if times.len() > 7 {
+                    times.pop_front();
+                }
+                let load = match (times.front(), times.back()) {
+                    (Some(a), Some(b)) if times.len() == 7 => Some((b.0 - a.0) as f64 * 100.0 / (b.1 - a.1).max(1) as f64),
+                    _ => None,
+                };
+                let temp = crate::platform::cpu_temp();
+                let hot = too_hot(HOT.load(Ordering::SeqCst), temp, load);
+                HOT.store(hot, Ordering::SeqCst);
                 let battery = default_db_path()
                     .and_then(|db| findling_core::read_setting(&db, "pause_on_battery"))
                     .map(|v| v.as_deref() == Some("true"))
@@ -135,6 +171,9 @@ impl Indexer {
                 {
                     let mut status = watch.status.lock().unwrap();
                     status.on_battery = battery;
+                    status.hot = hot;
+                    (status.temp, status.load) = (temp, load);
+                    (status.max_temp, status.max_load) = (HOT_C, BUSY);
                     status.user_paused = user;
                 }
                 if watch.hold.swap(now, Ordering::SeqCst) != now {
@@ -143,6 +182,7 @@ impl Indexer {
                         let _ = wake.send(());
                     }
                 }
+            }
             });
         }
         std::thread::spawn(move || {
@@ -435,4 +475,19 @@ fn watcher_for(wake: &Sender<()>, current: &mut Option<RecommendedWatcher>) -> b
     }
     *current = Some(fresh);
     any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::too_hot;
+
+    #[test]
+    fn pauses_when_hot_or_busy_and_waits_to_cool() {
+        assert!(!too_hot(false, Some(85.0), Some(80.0)));
+        assert!(too_hot(false, Some(91.0), Some(10.0)));
+        assert!(too_hot(false, Some(50.0), Some(90.0)));
+        assert!(too_hot(true, Some(85.0), Some(10.0)));
+        assert!(!too_hot(true, Some(75.0), Some(60.0)));
+        assert!(!too_hot(false, None, None));
+    }
 }

@@ -1,13 +1,14 @@
 //! What the window needs besides searching: the folder tree, counts, settings and exclusions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::Result;
-use rusqlite::OptionalExtension;
+use rusqlite::{params_from_iter, OptionalExtension};
 use serde::Serialize;
 
-use crate::Index;
+use crate::category::Category;
+use crate::{filters, query, Index, Scope};
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Folder {
@@ -120,6 +121,50 @@ impl Index {
             }
         }
         Ok(())
+    }
+
+    /// The user's own folders with the most files, `most` at the most, with the number that `in:"name"` finds. Folders a
+    /// category already stands for are left out, and so are those with fewer than `least` files.
+    pub fn albums(&self, most: usize, least: usize) -> Result<Vec<(String, usize)>> {
+        let known = [Category::Screenshot, Category::Camera, Category::WhatsApp, Category::Download].map(|c| format!("NOT {}", c.clause()));
+        let mut statement = self.db.prepare(&format!("SELECT files.path FROM files WHERE {}", known.join(" AND ")))?;
+        let mut rows = statement.query([])?;
+        let mut sizes: HashMap<String, usize> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let name = Path::new(row.get_ref(0)?.as_str()?).parent().and_then(Path::file_name).and_then(|n| n.to_str());
+            // A quote cannot be typed inside `in:"..."`. Names such as "0" or "100" say nothing.
+            if let Some(name) = name.filter(|n| !n.contains('"') && n.chars().filter(|c| c.is_alphabetic()).count() >= 2) {
+                *sizes.entry(name.to_owned()).or_default() += 1;
+            }
+        }
+        let mut found: Vec<(String, usize)> = sizes.into_iter().filter(|(_, n)| *n >= least).collect();
+        found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        found.truncate(most);
+        for (name, count) in &mut found {
+            let query = query::parse(&format!("in:\"{name}\""));
+            let (clauses, args) = filters(&query, &Scope::default());
+            let sql = format!("SELECT count(*) FROM files WHERE {}", clauses.join(" AND "));
+            *count = self.db.query_row(&sql, params_from_iter(args), |r| r.get::<_, i64>(0))? as usize;
+        }
+        Ok(found)
+    }
+
+    /// How many files are of this kind, the same ones that `is:` finds.
+    pub fn count_category(&self, category: Category) -> Result<usize> {
+        let query = query::Query { category: Some(category), ..Default::default() };
+        let (clauses, args) = filters(&query, &Scope::default());
+        let filter = clauses.join(" AND ");
+        if !category.needs_text() {
+            let sql = format!("SELECT count(*) FROM files WHERE {filter}");
+            return Ok(self.db.query_row(&sql, params_from_iter(args), |r| r.get::<_, i64>(0))? as usize);
+        }
+        let mut statement = self.db.prepare(&format!("SELECT texts.body FROM files JOIN texts ON texts.rowid = files.id WHERE {filter}"))?;
+        let mut rows = statement.query(params_from_iter(args))?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += usize::from(category.fits(row.get_ref(0)?.as_str()?));
+        }
+        Ok(count)
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {

@@ -942,3 +942,60 @@ fn emptying_the_index_gives_its_space_back() {
     assert!(!index.needs_tidy().unwrap());
     assert_eq!(refresh(&mut index).added, 20, "and everything can be read again");
 }
+
+#[test]
+fn finds_exact_copies_and_says_when_they_share_a_folder() {
+    let (_tmp, docs, mut index) = setup();
+    fs::create_dir(docs.join("other")).unwrap();
+    fs::write(docs.join("a.txt"), "same bytes").unwrap();
+    fs::write(docs.join("b.txt"), "same bytes").unwrap();
+    fs::write(docs.join("c.txt"), "one more").unwrap();
+    fs::write(docs.join("other/c.txt"), "one more").unwrap();
+    index.add_root(&docs).unwrap();
+    index.refresh(None, &mut |_, _, _, _| true).unwrap();
+    // Text files are not hashed as they are read, so the test says which ones are the same.
+    index.db.execute("UPDATE files SET hash = (SELECT body FROM (SELECT rowid, substr(body, instr(body, char(10))) AS body FROM texts) WHERE rowid = files.id)", []).unwrap();
+    let found = index.duplicates().unwrap();
+    let shape: Vec<_> = found.iter().map(|g| (g.exact, g.same_folder, g.files.len())).collect();
+    assert_eq!(shape, [(true, true, 2), (true, false, 2)]);
+}
+
+#[test]
+fn categories_hold_only_what_they_name() {
+    let (_tmp, _docs, index) = setup();
+    let add = |path: &str, kind: &str, text: &str| {
+        index.db.execute("INSERT INTO files (path, kind, mtime, size, failed, pages) VALUES (?1, ?2, 1, 1, 0, '[]')", params![path, kind]).unwrap();
+        let name = path.rsplit('/').next().unwrap();
+        index.db.execute("INSERT INTO texts (rowid, body) VALUES (?1, ?2)", params![index.db.last_insert_rowid(), format!("{name}\n{text}")]).unwrap();
+    };
+    let s = "/storage/emulated/0";
+    add(&format!("{s}/Pictures/Screenshots/a.jpg"), "image", "your order has a new message");
+    add(&format!("{s}/Pictures/Screenshot_2026_com.whatsapp.jpg"), "image", "chat");
+    add(&format!("{s}/Pictures/screenshot tests/logo.png"), "image", "logo");
+    add(&format!("{s}/DCIM/Camera/IMG_1.jpg"), "image", "do not order a ticket at the screen");
+    add(&format!("{s}/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/w.jpg"), "image", "Payment successful\nTransaction\nID 4411 Rs. 250");
+    add(&format!("{s}/Pictures/IMG-20260101-WA0001.jpg"), "image", "hello");
+    add(&format!("{s}/Download/bill.pdf"), "pdf", "Tax Invoice GSTIN 22 Total amount ₹1,200.00");
+    add(&format!("{s}/Download/train.pdf"), "pdf", "PNR 123 coach S4 berth 12 passenger");
+    add(&format!("{s}/Download/code.txt"), "text", "invoice total amount paid $5, ticket seat gate");
+    let check = |query: &str, expected: &[&str]| {
+        assert_eq!(names(&index, query), expected, "{query}");
+        let category = category::Category::of(query.split_once(':').unwrap().1).unwrap();
+        assert_eq!(index.count_category(category).unwrap(), expected.len(), "the number shown is the number found: {query}");
+    };
+    check("is:screenshot", &["Screenshot_2026_com.whatsapp.jpg", "a.jpg"]);
+    check("is:camera", &["IMG_1.jpg"]);
+    check("is:whatsapp", &["IMG-20260101-WA0001.jpg", "w.jpg"]);
+    check("is:receipt", &["bill.pdf", "w.jpg"]);
+    check("is:ticket", &["train.pdf"]);
+    check("is:document", &["bill.pdf", "code.txt", "train.pdf"]);
+    check("is:download", &["bill.pdf", "code.txt", "train.pdf"]);
+    for n in 0..3 {
+        add(&format!("{s}/Pictures/Goa trip/{n}.jpg"), "image", "beach");
+        add(&format!("{s}/Pictures/100/{n}.jpg"), "image", "x");
+    }
+    add(&format!("{s}/Pictures/One/1.jpg"), "image", "x");
+    assert_eq!(index.albums(8, 2).unwrap(), [("Goa trip".to_owned(), 3)], "own folders only, not those of a category");
+    assert_eq!(names(&index, "in:\"Goa trip\"").len(), 3);
+    assert_eq!(names(&index, "is:download coach"), ["train.pdf"], "words narrow a category down");
+}
