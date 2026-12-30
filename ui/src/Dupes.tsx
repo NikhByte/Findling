@@ -98,12 +98,26 @@ export function Dupes({ onClose, trash }: Props) {
       const gone = new Set(await trash(files));
       setGroups((now) => (now ?? []).map((g) => ({ ...g, files: g.files.filter((f) => !gone.has(f.id)) })).filter((g) => g.files.length > 1));
       setPicked((now) => new Set([...now].filter((id) => !gone.has(id))));
-      if (gone.size < files.length) setProblem(`${files.length - gone.size} files could not be moved to the trash.`);
+      if (gone.size < files.length) setProblem(`${files.length - gone.size} ${files.length - gone.size === 1 ? 'file' : 'files'} could not be moved to the trash.`);
     } catch (e) {
       setProblem(String(e));
     }
     setBusy(false);
   };
+
+  // Escape takes one step back: first out of a question, then out of the window.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || busy) return;
+      e.preventDefault();
+      if (asking || deleting !== null) {
+        setAsking(false);
+        setDeleting(null);
+      } else onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   const exact = listed.filter((g) => g.exact);
   const spare = exact.reduce((n, g) => n + g.files.length - 1, 0);
@@ -113,12 +127,13 @@ export function Dupes({ onClose, trash }: Props) {
       <div className="flex flex-wrap items-center gap-2 p-3 border-b border-(--line)">
         <h1 className="m-0 mr-auto w-full sm:w-auto text-base font-semibold">Similar photos and duplicates</h1>
         {[true, false].map((only) => (
-          <button key={String(only)} className={`button ${photos === only ? 'on' : ''}`} aria-pressed={photos === only} onClick={() => { setPhotos(only); setShown(STEP); setPicked(new Set()); setAsking(false); }}>{only ? 'Photos' : 'All files'}</button>
+          <button key={String(only)} className={`button ${photos === only ? 'on' : ''}`} aria-pressed={photos === only} onClick={() => { setPhotos(only); setShown(STEP); setPicked(new Set()); setAsking(false); setDeleting(null); }}>{only ? 'Photos' : 'All files'}</button>
         ))}
         {spare > 0 && <button className="button" disabled={busy} onClick={pickSpare}>Select {spare.toLocaleString()} spare exact copies</button>}
-        {picked.size > 0 && <button className="button" disabled={busy} onClick={() => setPicked(new Set())}>Unselect all</button>}
+        {picked.size > 0 && <button className="button" disabled={busy} onClick={() => { setPicked(new Set()); setAsking(false); }}>Unselect all</button>}
         {picked.size > 0 && !asking && <button className="button on" disabled={busy} onClick={() => setAsking(true)}>Move {picked.size.toLocaleString()} to trash</button>}
-        {asking && <button className="button on" onClick={() => remove(chosen)}>Yes, trash {picked.size.toLocaleString()} files</button>}
+        {asking && <button className="button on" onClick={() => remove(chosen)}>Yes, trash {picked.size.toLocaleString()} {picked.size === 1 ? 'file' : 'files'}</button>}
+        {asking && <button className="button" onClick={() => setAsking(false)}>Cancel</button>}
         <button className="button" onClick={onClose}>Close</button>
       </div>
       {asking && emptied > 0 && <p className="m-0 px-3 py-2 text-sm text-red-600">In {emptied.toLocaleString()} {emptied === 1 ? 'group' : 'groups'} every copy is selected, so none of it would be left.</p>}

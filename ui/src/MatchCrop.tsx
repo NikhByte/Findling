@@ -35,7 +35,9 @@ export function MatchCrop({ card, className = '' }: { card: Card; className?: st
     const watcher = new IntersectionObserver(([entry]) => {
       if (!entry?.isIntersecting) return;
       watcher.disconnect();
-      turn().then(() =>
+      turn().then(() => {
+        // The result left the list while this waited its turn.
+        if (cancelled) return done();
         invoke<Crop>('crop', { id: card.id, terms: card.terms })
           .then((found) => {
             if (cache.size > 400) cache.clear();
@@ -43,8 +45,8 @@ export function MatchCrop({ card, className = '' }: { card: Card; className?: st
             if (!cancelled) setCrop(found);
           })
           .catch(() => cache.set(key, null))
-          .finally(done),
-      );
+          .finally(done);
+      });
     });
     watcher.observe(box.current);
     return () => {

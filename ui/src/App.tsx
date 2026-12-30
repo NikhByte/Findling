@@ -96,6 +96,8 @@ export default function App() {
   // True after the arrow keys have stepped through results from the search box, so Left and Right keep stepping
   // until you type or click in the box again.
   const stepping = useRef(false);
+  // What the search box held right after the last paste into it.
+  const pasted = useRef<string | null>(null);
   const suggestions = useSuggestions(query);
 
   const report = useCallback((e: unknown) => setError(String(e)), []);
@@ -110,8 +112,14 @@ export default function App() {
   useEffect(() => {
     reload();
     getVersion().then(setVersion).catch(() => {});
-    const timer = window.setInterval(reload, 1500);
-    return () => window.clearInterval(timer);
+    // Nobody is looking while the window is hidden, so it catches up once it is shown again.
+    const look = () => { if (!document.hidden) reload(); };
+    const timer = window.setInterval(look, 1500);
+    document.addEventListener('visibilitychange', look);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', look);
+    };
   }, [reload]);
 
   const theme = overview?.settings.theme ?? 'system';
@@ -139,6 +147,7 @@ export default function App() {
         setSelected((id) => (found.some((c) => c.id === id) ? id : (found[0]?.id ?? null)));
       })
       .catch((e) => {
+        if (stale) return;
         setLoading(false);
         report(e);
       });
@@ -203,9 +212,11 @@ export default function App() {
     };
   }, [selected, terms, page, modified, previewing, report]);
 
+  const noticeTimer = useRef(0);
   const say = (text: string) => {
     setNotice(text);
-    window.setTimeout(() => setNotice(''), 2500);
+    window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(''), 2500);
   };
   const add = useCallback((paths: string[]) => run('add_paths', { paths }), [run]);
   const pick = (folders: boolean) => run('pick', { folders });
@@ -459,7 +470,8 @@ export default function App() {
       stepping.current = field === box;
       const at = cards.findIndex((c) => c.id === selected);
       // In the grid, up and down move by a row.
-      const columns = grid && !viewing ? Math.max(1, Math.floor((window.innerWidth - 240) / 202)) : 1;
+      const tiles = grid && !viewing ? document.querySelector('[data-tiles]') : null;
+      const columns = tiles ? getComputedStyle(tiles).gridTemplateColumns.split(' ').length : 1;
       const step = { ArrowUp: -columns, ArrowDown: columns, ArrowLeft: -1, ArrowRight: 1 }[e.key as 'ArrowUp'];
       const next = cards[Math.max(0, Math.min(cards.length - 1, at + step))];
       if (next) setSelected(next.id);
@@ -487,11 +499,13 @@ export default function App() {
     } else if (e.key.toLowerCase() === 'v' && e.ctrlKey && !e.shiftKey && !e.altKey) {
       // Files copied in a file manager are added to the index. Anything else (text) pastes as usual, so the
       // paste is left alone and only undone if the clipboard turned out to hold files.
-      const before = box ? query : null;
+      const before = query;
+      pasted.current = null;
       invoke<{ added: number; known: number }>('paste_files')
         .then(({ added, known }) => {
           if (added + known === 0) return;
-          if (before !== null) setQuery(before);
+          // Only what the paste itself put there; anything typed since is kept.
+          setQuery((now) => (now === pasted.current ? before : now));
           say(added > 0
             ? `Added ${added} ${added === 1 ? 'item' : 'items'} to the index${known ? `, ${known} already there` : ''}. Reading starts in a moment.`
             : known === 1 ? 'That one is already in the index.' : `Those ${known} are already in the index.`);
@@ -601,7 +615,7 @@ export default function App() {
             aria-label="Search"
             placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
             value={query}
-            onChange={(e) => { stepping.current = false; setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
+            onChange={(e) => { stepping.current = false; if ((e.nativeEvent as InputEvent).inputType === 'insertFromPaste') pasted.current = e.target.value; setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
             onClick={() => { stepping.current = false; setDropdown(true); }}
             onBlur={() => setDropdown(false)}
             onKeyDown={(e) => {
@@ -972,7 +986,7 @@ export default function App() {
                 report(e);
               }
             }
-            setUndo(paths);
+            if (paths.length) offerUndo(paths);
             return gone;
           }}
         />

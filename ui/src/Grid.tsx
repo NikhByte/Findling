@@ -83,7 +83,7 @@ interface Props {
 export function Grid({ cards, selected, checked, onPick, onDragCard, onView, onTick, onSweep, onPress, size }: Props) {
   const picked = new Set(checked);
   return (
-    <div className={`grid gap-3 p-3 ${checked.length ? 'selecting' : ''}`} style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${size}px, 1fr))` }}>
+    <div data-tiles className={`grid gap-3 p-3 ${checked.length ? 'selecting' : ''}`} style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${size}px, 1fr))` }}>
       {cards.map((card) => (
         <button
           key={card.id}
