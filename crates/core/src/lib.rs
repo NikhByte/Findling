@@ -465,10 +465,18 @@ impl Index {
     }
 
     /// Pictures that look like the words, best first. The score is from the model itself (50 is the lowest that is shown),
-    /// not relative to the best one, so a poor match is never shown as 100.
-    pub fn pictures(&self, words: &str) -> Result<Vec<Hit>> {
+    /// not relative to the best one, so a poor match is never shown as 100. Only the type and folder of `scope` count.
+    pub fn pictures(&self, words: &str, scope: &Scope) -> Result<Vec<Hit>> {
         let Some(clip) = &self.clip else { return Ok(Vec::new()) };
-        let found = clip.look_like(&self.db, words)?;
+        let within: Option<HashSet<i64>> = if scope.kind.is_some() || scope.folder.is_some() {
+            let (clauses, args) = filters(&Query::default(), scope);
+            let mut statement = self.db.prepare(&format!("SELECT files.id FROM files WHERE {}", clauses.join(" AND ")))?;
+            let ids = statement.query_map(params_from_iter(args), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Some(ids)
+        } else {
+            None
+        };
+        let found = clip.look_like(&self.db, words, within.as_ref())?;
         let mut out = Vec::new();
         for (id, score) in found {
             let row = self.db.query_row(
@@ -1140,6 +1148,7 @@ impl Index {
     ) -> Result<Vec<Hit>> {
         let (mut clauses, mut args) = filters(query, scope);
         let mut full_text = Vec::new();
+        let mut short = Vec::new();
         for options in choices {
             // The trigram index needs three characters; shorter words are scanned.
             if options[0].chars().count() >= 3 {
@@ -1153,24 +1162,38 @@ impl Index {
             } else if !any {
                 clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
                 args.push(options[0].clone().into());
+            } else {
+                short.push(options[0].clone());
             }
         }
         let ranked = !full_text.is_empty();
-        if ranked {
+        // Any one word is enough, and only some of them are in the trigram index: a file may have just a short one.
+        let mixed = ranked && !short.is_empty();
+        let mut ranks = "";
+        let mut join = "";
+        if mixed {
+            ranks = "WITH ranks AS MATERIALIZED (SELECT rowid AS id, bm25(texts) AS weight FROM texts WHERE texts MATCH ?)";
+            join = "LEFT JOIN ranks ON ranks.id = files.id";
+            args.insert(0, full_text.join(" OR ").into());
+            clauses.push(format!("(ranks.id IS NOT NULL{})", " OR instr(lower(texts.body), ?) > 0".repeat(short.len())));
+            args.extend(short.into_iter().map(Value::from));
+        } else if ranked {
             clauses.push("texts MATCH ?".to_owned());
             args.push(full_text.join(if any { " OR " } else { " AND " }).into());
         }
         let order = match scope.sort {
+            // Files with only a short word have no rank, and come last.
+            Sort::Best if mixed => "ranks.weight IS NULL, ranks.weight, files.mtime DESC",
             Sort::Best if ranked => "bm25(texts), files.mtime DESC",
             Sort::Best | Sort::Newest => "files.mtime DESC",
             Sort::Oldest => "files.mtime ASC",
             // The first line of the stored text is the file name.
             Sort::Name => "lower(substr(texts.body, 1, instr(texts.body, char(10)))), files.path",
         };
-        let score = if ranked { "bm25(texts)" } else { "NULL" };
+        let score = if mixed { "ranks.weight" } else if ranked { "bm25(texts)" } else { "NULL" };
         let sql = format!(
-            "SELECT files.id, files.path, files.kind, files.mtime, files.thumb, texts.body, {score}
-             FROM texts JOIN files ON files.id = texts.rowid
+            "{ranks} SELECT files.id, files.path, files.kind, files.mtime, files.thumb, texts.body, {score}
+             FROM texts JOIN files ON files.id = texts.rowid {join}
              WHERE {} ORDER BY {order}",
             clauses.join(" AND ")
         );
@@ -1311,7 +1334,7 @@ fn filters(query: &Query, scope: &Scope) -> (Vec<String>, Vec<Value>) {
     ] {
         if let Some(limit) = bound {
             clauses.push(format!("{column} {comparison} ?"));
-            args.push((limit as i64).into());
+            args.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
         }
     }
     if let Some(kind) = scope.kind {

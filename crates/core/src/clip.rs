@@ -4,6 +4,7 @@
 //! The model never sees the network. Each picture is turned into a short list of numbers once,
 //! in the background; a search turns the typed words into numbers and compares.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -225,8 +226,10 @@ impl Clip {
     }
 
     /// Pictures that really look like the words: above the floor and near the best one.
-    pub fn look_like(&self, db: &Connection, words: &str) -> Result<Vec<(i64, f32)>> {
+    /// `within` limits it to some files, so the best of those sets the bar and not a better one elsewhere.
+    pub fn look_like(&self, db: &Connection, words: &str, within: Option<&HashSet<i64>>) -> Result<Vec<(i64, f32)>> {
         let mut scored = self.look_like_all(db, words)?;
+        scored.retain(|(id, _)| within.is_none_or(|ids| ids.contains(id)));
         let best = scored.first().map_or(0.0, |s| s.1);
         scored.retain(|(_, s)| *s >= MIN_SCORE && *s >= best - NEAR_BEST);
         Ok(scored)

@@ -3,6 +3,8 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
+use crate::office::unescape;
+
 const SHOWN: &[&str] = &["from", "to", "cc", "subject", "date"];
 /// Nested multipart messages deeper than this are ignored.
 const MAX_DEPTH: usize = 6;
@@ -117,18 +119,36 @@ fn headers_of(head: &str) -> Vec<(String, String)> {
 }
 
 fn strip_tags(html: &str, out: &mut String) {
-    let mut inside = false;
-    for c in html.chars() {
-        match c {
-            '<' => inside = true,
-            '>' => {
-                inside = false;
-                out.push(' ');
-            }
-            c if !inside => out.push(c),
-            _ => {}
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        if tail.starts_with("<!--") {
+            rest = tail.find("-->").map_or("", |end| &tail[end + 3..]);
+            continue;
+        }
+        if !tail[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) {
+            // A lone "less than" sign, not a tag.
+            text.push('<');
+            rest = &tail[1..];
+            continue;
+        }
+        let Some(close) = tail.find('>') else {
+            rest = "";
+            break;
+        };
+        let name = tail[1..close].split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+        rest = &tail[close + 1..];
+        text.push(' ');
+        // What is inside these is not for reading, and a script may hold "<" itself.
+        if let Some(end) = ["</style", "</script"].into_iter().find(|end| end[2..].eq_ignore_ascii_case(name)) {
+            let at = rest.as_bytes().windows(end.len()).position(|w| w.eq_ignore_ascii_case(end.as_bytes()));
+            rest = at.map_or("", |at| &rest[at..]);
         }
     }
+    text.push_str(rest);
+    out.push_str(&unescape(&text));
 }
 
 fn quoted_printable(text: &str) -> String {

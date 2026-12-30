@@ -41,7 +41,7 @@ fn number(text: &str, with_units: bool) -> Option<u64> {
         (true, "gb") => 1 << 30,
         _ => return None,
     };
-    Some(count * scale)
+    count.checked_mul(scale)
 }
 
 /// Splits on spaces, keeping what is inside double quotes together.
@@ -150,7 +150,7 @@ fn parse_on(input: &str, today: NaiveDate) -> Query {
                 // `>` and `<` followed by a number; a size may end in kb, mb or gb.
                 if let Some(amount) = value.get(1..).and_then(|n| number(n, key == "size")) {
                     match value.as_bytes()[0] {
-                        b'>' => *min = Some(amount + 1),
+                        b'>' => *min = Some(amount.saturating_add(1)),
                         b'<' => *max = Some(amount.saturating_sub(1)),
                         _ => {}
                     }
@@ -298,7 +298,8 @@ pub fn contains_secret(text: &str) -> bool {
         let lower = line.to_lowercase();
         ["password", "passwd", "secret", "api_key", "apikey", "token"].iter().any(|label| {
             lower.find(label).is_some_and(|at| {
-                let rest = line[at + label.len()..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+                // Cut from the lowercase copy: a letter such as "İ" changes length there, so places do not carry over.
+                let rest = lower[at + label.len()..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
                 let rest = rest.trim_start();
                 rest.starts_with(['=', ':']) && {
                     let value = rest[1..].trim().trim_matches(['"', '\'']);

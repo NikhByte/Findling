@@ -139,7 +139,7 @@ fn text_of(xml: &str, rules: &Rules, out: &mut String) {
     }
 }
 
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     if !text.contains('&') {
         return text.to_owned();
     }

@@ -1,8 +1,9 @@
 //! Turns one file into searchable text, line positions and a thumbnail.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use image::{DynamicImage, ImageFormat, ImageReader};
@@ -191,13 +192,43 @@ fn join(pages: &[Vec<TextLine>]) -> String {
         .join("\n")
 }
 
+/// Runs a program to its end and keeps what it wrote. It is stopped when the file being read on this thread is
+/// given up on; left running, it would hold up every file after it.
+pub(crate) fn run(command: &mut Command, missing: &'static str) -> Result<Output> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context(missing)?;
+    // Read while it runs, or a program with much to say would wait forever for room.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if crate::ocr::cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("reading took too long");
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    };
+    Ok(Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+}
+
 fn extract_pdf(path: &Path, ocr: Option<&Ocr>) -> Result<Extracted> {
-    let output = Command::new("pdftotext")
-        .args(["-bbox-layout", "-enc", "UTF-8", "-l", &MAX_PDF_PAGES.to_string()])
-        .arg(path)
-        .arg("-")
-        .output()
-        .context("pdftotext is not installed (package poppler-utils)")?;
+    let output = run(
+        Command::new("pdftotext").args(["-bbox-layout", "-enc", "UTF-8", "-l", &MAX_PDF_PAGES.to_string()]).arg(path).arg("-"),
+        "pdftotext is not installed (package poppler-utils)",
+    )?;
     if !output.status.success() {
         bail!("cannot read PDF: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -226,15 +257,16 @@ pub fn render_page(path: &Path, page: usize, dpi: u32) -> Result<DynamicImage> {
     let dir = tempfile::tempdir()?;
     let prefix = dir.path().join("page");
     let number = page.to_string();
-    let status = Command::new("pdftoppm")
-        .args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &number, "-l", &number])
-        // Keeps an oversized page from filling memory.
-        .args(["-scale-to", &(dpi * 14).to_string()])
-        .arg(path)
-        .arg(&prefix)
-        .status()
-        .context("pdftoppm is not installed (package poppler-utils)")?;
-    if !status.success() {
+    let output = run(
+        Command::new("pdftoppm")
+            .args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &number, "-l", &number])
+            // Keeps an oversized page from filling memory.
+            .args(["-scale-to", &(dpi * 14).to_string()])
+            .arg(path)
+            .arg(&prefix),
+        "pdftoppm is not installed (package poppler-utils)",
+    )?;
+    if !output.status.success() {
         bail!("cannot draw page {page}");
     }
     open_image(&prefix.with_extension("png"))

@@ -164,7 +164,7 @@ fn matches(
     if plain && lookalikes.unwrap_or(true) && !matches!(mode, Mode::Phrase) && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
         if let Some(clip) = indexer.clip() {
             index.set_clip(Some(clip));
-            let pictures = index.pictures(&query).unwrap_or_default();
+            let pictures = index.pictures(&query, &scope).unwrap_or_default();
             if matches!(sort, Sort::Best) {
                 hits = findling_core::fuse(vec![hits, pictures]);
             } else {

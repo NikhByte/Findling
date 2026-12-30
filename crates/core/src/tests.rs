@@ -567,13 +567,22 @@ fn pictures_are_found_by_words() {
     assert_eq!(index.embed_pictures(2).unwrap(), 1);
     assert_eq!(index.embed_pictures(2).unwrap(), 0);
     for (word, file) in [("red", "a.png"), ("blue", "b.png"), ("green", "c.png")] {
-        let found = index.pictures(word).unwrap();
+        let found = index.pictures(word, &Scope::default()).unwrap();
         assert_eq!(found.len(), 1, "{word}");
         assert!(found[0].path.ends_with(file), "{word}: {}", found[0].path);
         assert_eq!(found[0].score, Some(100));
     }
     // Words the model does not know match nothing.
-    assert!(index.pictures("zebra").unwrap().is_empty());
+    assert!(index.pictures("zebra", &Scope::default()).unwrap().is_empty());
+    // A chosen folder or type holds for pictures too, and a better match elsewhere does not hide those inside.
+    let sub = docs.join("sub");
+    let path = sub.join("d.png").to_string_lossy().into_owned();
+    index.db.execute("UPDATE files SET path = ?1 WHERE id = 1", [path]).unwrap();
+    let inside = sub.to_string_lossy().into_owned();
+    let found = |word: &str, scope: &Scope| index.pictures(word, scope).unwrap().iter().map(|h| h.id).collect::<Vec<_>>();
+    assert_eq!(found("red", &Scope { folder: Some(&inside), ..Scope::default() }), [1]);
+    assert!(found("blue", &Scope { folder: Some(&inside), ..Scope::default() }).is_empty());
+    assert!(found("red", &Scope { kind: Some("pdf"), ..Scope::default() }).is_empty());
     drop(tmp);
 }
 
@@ -1113,4 +1122,81 @@ fn merging_rankings_favours_files_that_both_have() {
     // Nothing in common: the lists take turns, the first list leading.
     let merged: Vec<i64> = fuse(vec![pick(&[0, 1]), pick(&[2])]).iter().map(|h| h.id).collect();
     assert_eq!(merged, [ids[0], ids[2], ids[1]]);
+}
+
+#[test]
+fn any_word_search_also_finds_files_with_only_the_short_word() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "go").unwrap();
+    fs::write(docs.join("b.txt"), "rust").unwrap();
+    fs::write(docs.join("c.txt"), "neither").unwrap();
+    refresh(&mut index);
+    let found = |input: &str, scope: &Scope| {
+        index.search_in(input, scope, 20).unwrap().iter().map(|h| h.path.rsplit('/').next().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    // The file with a rank first, the one without last.
+    assert_eq!(found("go OR rust", &Scope::default()), ["b.txt", "a.txt"]);
+    assert_eq!(found("go rust", &Scope { mode: Mode::Any, ..Scope::default() }), ["b.txt", "a.txt"]);
+    assert_eq!(found("go rust", &Scope { partial: true, ..Scope::default() }), ["b.txt", "a.txt"]);
+    assert_eq!(found("go rust", &Scope { mode: Mode::Any, sort: Sort::Name, ..Scope::default() }), ["a.txt", "b.txt"]);
+    // The other filters still hold, whatever order the values are handed over in.
+    let folder = docs.join("none").to_string_lossy().into_owned();
+    assert!(found("go rust", &Scope { mode: Mode::Any, folder: Some(&folder), ..Scope::default() }).is_empty());
+    assert_eq!(found("go OR rust type:text", &Scope::default()).len(), 2);
+}
+
+#[test]
+fn looking_for_secrets_survives_letters_that_change_length() {
+    for text in ["İİİ password", "İİİİ password = é", "İ passwordé"] {
+        assert!(!query::contains_secret(text), "{text}");
+    }
+    for text in ["password = supersecret", "İ password=é12345", "İİİİİİ password = supersecret", "\u{212A}\u{212A} Password: supersecret"] {
+        assert!(query::contains_secret(text), "{text}");
+    }
+}
+
+#[test]
+fn enormous_size_and_page_limits_match_nothing() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "small").unwrap();
+    refresh(&mut index);
+    for limit in ["size:>9999999999gb", "size:>18446744073709551615", "pages:>18446744073709551615"] {
+        assert!(names(&index, limit).is_empty(), "{limit}");
+    }
+    assert_eq!(names(&index, "size:<9999999999gb"), ["a.txt"]);
+    // Too large to hold at all, so it is ignored like any limit that cannot be read.
+    assert_eq!(names(&index, "size:>999999999999gb"), ["a.txt"]);
+}
+
+#[test]
+fn web_page_emails_keep_only_their_readable_text() {
+    let (_tmp, docs, mut index) = setup();
+    let mail = "Subject: Bill\r\nContent-Type: text/html\r\n\r\n<STYLE type=\"a\">body{color:red}</Style><!-- hidden > note --><script>if (a<b) { track(); }</script><p>Invoice&nbsp;42 &amp; 3 < 5</p><styled>kept</styled>";
+    fs::write(docs.join("m.eml"), mail).unwrap();
+    fs::write(docs.join("open.eml"), "Subject: Cut\nContent-Type: text/html\n\n<p>start</p><style>never closed").unwrap();
+    refresh(&mut index);
+    let body = |name: &str| index.file(index.search(name, 1).unwrap()[0].id).unwrap().body;
+    let words = body("m.eml").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(words, "Subject: Bill Invoice 42 & 3 < 5 kept");
+    assert!(body("open.eml").contains("start") && !body("open.eml").contains("never"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_hangs_is_stopped_with_its_file() {
+    use std::process::Command;
+    let mut late = Vec::new();
+    let started = Instant::now();
+    let hung = run_within(Duration::from_millis(200), &mut late, |cancel| {
+        ocr::set_cancel(Some(cancel));
+        extract::run(Command::new("sleep").arg("60"), "no sleep").is_err()
+    });
+    assert!(hung.is_none());
+    wait_for_late(&mut late, Duration::from_secs(5));
+    assert!(late.is_empty() && started.elapsed() < Duration::from_secs(5), "the next file must not wait for it");
+    // One that writes more than a pipe holds, on both sides, is read to the end.
+    let much = "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2; exit 3";
+    let output = extract::run(Command::new("sh").args(["-c", much]), "no sh").unwrap();
+    assert_eq!((output.stdout.len(), output.stderr.len(), output.status.code()), (300000, 300000, Some(3)));
+    assert!(extract::run(&mut Command::new("no-such-program-here"), "not installed").unwrap_err().to_string().contains("not installed"));
 }
