@@ -999,3 +999,118 @@ fn categories_hold_only_what_they_name() {
     assert_eq!(names(&index, "in:\"Goa trip\"").len(), 3);
     assert_eq!(names(&index, "is:download coach"), ["train.pdf"], "words narrow a category down");
 }
+
+/// Each search with the file it should put near the top. Run this before and after a ranking change.
+#[test]
+fn searches_find_the_file_they_should() {
+    let (_tmp, docs, mut index) = setup();
+    for (name, text) in [
+        ("electricity-march.txt", "Electricity bill for March. Amount due 1240 rupees. Meter reading 4481."),
+        ("electricity-april.txt", "Electricity bill for April. Amount due 990 rupees. Paid online."),
+        ("flight-goa.txt", "Boarding pass. Flight to Goa, seat 14C, gate 7, departure 06:45."),
+        ("train-pune.txt", "Train ticket to Pune. Coach B2, berth 41, PNR 8812004571."),
+        ("rent-agreement.txt", "Rent agreement between landlord and tenant for eleven months. Deposit 50000."),
+        ("resume.txt", "Resume. Skills: Rust, React, SQLite. Projects: search tool, diff viewer."),
+        ("recipe-biryani.txt", "Chicken biryani recipe. Marinate with yogurt, layer rice, cook on low flame."),
+        ("recipe-cake.txt", "Chocolate cake recipe. Flour, cocoa, sugar, eggs, bake for thirty minutes."),
+        ("meeting-notes.txt", "Meeting notes. Launch moved to Friday. Priya writes the release notes."),
+        ("wifi.txt", "Router setup. Network name Sunflower, the wifi password is on the back."),
+        ("blood-report.txt", "Lab report. Haemoglobin 13.5, vitamin D low, cholesterol normal."),
+        ("insurance.txt", "Health insurance policy number HX-2291. Premium 18000 a year."),
+        ("laptop-invoice.txt", "Tax invoice. Laptop with 16 GB memory. Warranty two years. Total 72990."),
+        ("phone-invoice.txt", "Tax invoice. Phone OnePlus, 256 GB storage. Warranty one year."),
+        ("syllabus.txt", "Semester syllabus: operating systems, databases, computer networks."),
+        ("os-notes.txt", "Operating systems notes. Processes, threads, deadlock and paging."),
+        ("db-notes.txt", "Database notes. Transactions, isolation levels, write ahead log, deadlock."),
+        ("passport.txt", "Passport renewal appointment on 12 January. Carry address proof."),
+        ("gym.txt", "Gym membership receipt. Three months, paid by card."),
+        ("todo.txt", "Buy milk. Call the plumber about the kitchen leak. Pay rent."),
+    ] {
+        fs::write(docs.join(name), text).unwrap();
+    }
+    refresh(&mut index);
+
+    let searches = [
+        ("electricity march", "electricity-march.txt"), ("meter reading", "electricity-march.txt"),
+        ("april bill", "electricity-april.txt"), ("boarding pass", "flight-goa.txt"),
+        ("goa", "flight-goa.txt"), ("pnr", "train-pune.txt"), ("berth pune", "train-pune.txt"),
+        ("landlord", "rent-agreement.txt"), ("deposit", "rent-agreement.txt"), ("resume rust", "resume.txt"),
+        ("biryani", "recipe-biryani.txt"), ("cocoa", "recipe-cake.txt"), ("release notes", "meeting-notes.txt"),
+        ("launch friday", "meeting-notes.txt"), ("wifi password", "wifi.txt"), ("router", "wifi.txt"),
+        ("vitamin", "blood-report.txt"), ("cholesterol", "blood-report.txt"), ("insurance premium", "insurance.txt"),
+        ("HX-2291", "insurance.txt"), ("laptop warranty", "laptop-invoice.txt"), ("oneplus", "phone-invoice.txt"),
+        ("256 gb", "phone-invoice.txt"), ("syllabus", "syllabus.txt"), ("paging", "os-notes.txt"),
+        ("isolation", "db-notes.txt"), ("passport appointment", "passport.txt"), ("gym receipt", "gym.txt"),
+        ("plumber", "todo.txt"), ("kitchen leak", "todo.txt"),
+    ];
+    let mut missed = Vec::new();
+    for (words, wanted) in searches {
+        let hits = index.search(words, 3).unwrap();
+        if !hits.first().is_some_and(|h| h.path.ends_with(wanted)) {
+            missed.push((words, wanted));
+        }
+    }
+    assert!(missed.is_empty(), "not first: {missed:?}");
+}
+
+/// The app can be stopped at any moment while it reads. Nothing may be lost or broken by it.
+#[test]
+fn survives_being_stopped_while_reading() {
+    const WHERE: &str = "FINDLING_CRASH_DIR";
+    // The second copy of this test is the one that dies, part way through reading.
+    if let Some(dir) = std::env::var_os(WHERE) {
+        let mut index = Index::open(&PathBuf::from(dir).join("db/index.db")).unwrap();
+        let mut done = 0;
+        let _ = index.refresh(None, &mut |_, _, _, _| {
+            done += 1;
+            if done == 150 {
+                std::process::abort();
+            }
+            true
+        });
+        return;
+    }
+    let (tmp, docs, index) = setup();
+    for i in 0..400 {
+        fs::write(docs.join(format!("{i}.txt")), format!("paper number {i} crashword")).unwrap();
+    }
+    drop(index);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::survives_being_stopped_while_reading"])
+        .env(WHERE, tmp.path())
+        .output()
+        .unwrap()
+        .status;
+    assert!(!status.success(), "the reader was meant to die");
+
+    let mut index = Index::open(&tmp.path().join("db/index.db")).unwrap();
+    let check: String = index.db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(check, "ok");
+    let kept = index.search("crashword", 1000).unwrap().len();
+    assert!(kept > 0 && kept < 400, "stopped part way, so {kept} of 400 were kept");
+    refresh(&mut index);
+    assert_eq!(index.search("crashword", 1000).unwrap().len(), 400);
+}
+
+#[test]
+fn merging_rankings_favours_files_that_both_have() {
+    let (_tmp, docs, mut index) = setup();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(docs.join(name), "kettle").unwrap();
+    }
+    refresh(&mut index);
+    let all = |index: &Index| index.search("kettle", 3).unwrap();
+    let ids: Vec<i64> = all(&index).iter().map(|h| h.id).collect();
+    let pick = |wanted: &[usize]| {
+        let mut hits = all(&index);
+        hits.sort_by_key(|h| wanted.iter().position(|&w| ids[w] == h.id).unwrap_or(9));
+        hits.retain(|h| wanted.iter().any(|&w| ids[w] == h.id));
+        hits
+    };
+    // Third in the first list but also in the second: it moves to the top, and is listed once.
+    let merged: Vec<i64> = fuse(vec![pick(&[0, 1, 2]), pick(&[2])]).iter().map(|h| h.id).collect();
+    assert_eq!(merged, [ids[2], ids[0], ids[1]]);
+    // Nothing in common: the lists take turns, the first list leading.
+    let merged: Vec<i64> = fuse(vec![pick(&[0, 1]), pick(&[2])]).iter().map(|h| h.id).collect();
+    assert_eq!(merged, [ids[0], ids[2], ids[1]]);
+}

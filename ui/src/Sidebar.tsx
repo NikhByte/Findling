@@ -53,7 +53,7 @@ export function Sidebar({ overview, scope, onScope, onDupes, onAdd, onAddPath, o
             <Row key={label} label={label} count={count} active={scope.kind === kind && (kind !== null || !scope.folder)} onClick={() => onScope({ kind, folder: kind ? scope.folder : null })} />
           ),
         )}
-        <button className="side-row w-full text-left cursor-pointer" onClick={onDupes}>Duplicates…</button>
+        <button className="side-row w-full text-left cursor-pointer" onClick={onDupes}>Similar photos…</button>
       </div>
 
       <div>

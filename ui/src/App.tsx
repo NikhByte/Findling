@@ -701,7 +701,7 @@ export default function App() {
               <span className="ml-auto flex items-center gap-2 text-(--dim)">
                 <button
                   aria-pressed={lookalikes !== 'off'}
-                  title="Also list pictures that look like the words you typed, below the files that contain them"
+                  title="Also list pictures that look like the words you typed, mixed in with the files that contain them"
                   onClick={() => setLookalikes(lookalikes === 'off' ? 'on' : 'off')}
                   className={`rounded-md border border-(--line) px-2 py-0.5 cursor-pointer ${lookalikes !== 'off' ? 'on' : ''}`}
                 >
@@ -796,7 +796,7 @@ export default function App() {
                       {selectionBar && <li className="sticky top-0 z-20">{selectionBar}</li>}
                       {cards.map((item, at) => (
                         <li key={item.id} className="row relative border-b border-(--line)/60" onMouseEnter={(e) => sweepOver(e, item.id)}>
-                          {item.via === 'looks like it' && cards[at - 1]?.via !== 'looks like it' && (
+                          {sort !== 'best' && item.via === 'looks like it' && cards[at - 1]?.via !== 'looks like it' && (
                             <div className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-(--dim) bg-(--soft)">
                               Pictures that look like your words
                             </div>

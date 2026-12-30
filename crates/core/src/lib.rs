@@ -172,6 +172,35 @@ impl Look {
     }
 }
 
+/// How slowly a lower place loses weight in `fuse`; 60 is the usual choice.
+const FUSE_K: f64 = 60.0;
+
+/// Merges ranked lists into one by Reciprocal Rank Fusion: a file earns 1 / (60 + place) from each list that
+/// has it, so the lists' own scores never have to be comparable. A file in several lists is shown once, as
+/// the earliest list describes it, and ties go to that list.
+pub fn fuse(lists: Vec<Vec<Hit>>) -> Vec<Hit> {
+    let mut merged: Vec<(f64, Hit)> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for list in lists {
+        for (place, hit) in list.into_iter().enumerate() {
+            let earned = 1.0 / (FUSE_K + place as f64 + 1.0);
+            match at.get(&hit.id) {
+                Some(&i) => {
+                    let entry: &mut (f64, Hit) = &mut merged[i];
+                    entry.0 += earned;
+                }
+                None => {
+                    at.insert(hit.id, merged.len());
+                    merged.push((earned, hit));
+                }
+            }
+        }
+    }
+    // A stable sort keeps the order of the lists among equals.
+    merged.sort_by(|a, b| b.0.total_cmp(&a.0));
+    merged.into_iter().map(|(_, hit)| hit).collect()
+}
+
 /// What the sidebar narrows a search to.
 #[derive(Debug, Default)]
 pub struct Scope<'a> {

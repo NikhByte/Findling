@@ -162,6 +162,20 @@ index keeps a note of each removed text until its pieces are joined, and the lar
 ### Later
 Windows and macOS builds, Word files, Hindi and other scripts, search by picture content.
 
+### Next goal: better ranking, easier clean-up, proof it survives a crash
+
+Ideas taken from a comparison with a hybrid search engine proposal. No change to the index layout.
+
+- [x] Search quality test: fixed files, about 30 searches, the file each should find. Run before any ranking change.
+- [x] Reciprocal Rank Fusion on the desktop: one ranking for text matches and look-alike pictures.
+      The phone has only text matches, so there is nothing to merge there.
+- [x] Similar photos on desktop and phone: keep one of a set, or delete a single file.
+- [x] Crash test: stop the app while it reads, start again, nothing lost or broken.
+- [ ] Phone screens checked on the laptop with a stand-in for the app underneath; then on the phone.
+
+Later: meaning search over whole passages (costs reading time, heat and index size).
+Not planned: gRPC, own write-ahead log, own file format, HNSW. SQLite covers storage.
+
 ## Build order for v0.1.0
 
 Each step ends in something you can run.
