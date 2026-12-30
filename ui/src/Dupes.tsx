@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState } from 'react';
-import { bytes, fileName } from './api';
+import { bytes, fileName, shortDate } from './api';
 
 type Copy = { id: number; path: string; size: number; modified: number };
 type Group = { exact: boolean; same_folder: boolean; files: Copy[] };
@@ -87,8 +87,8 @@ export function Dupes({ onClose, trash }: Props) {
       return next;
     });
   };
-  const all = (groups ?? []).flatMap((g) => g.files);
-  const chosen = all.filter((f) => picked.has(f.id));
+  // By id, as a file can be in a set of exact copies and in one of look-alikes too.
+  const chosen = [...new Map((groups ?? []).flatMap((g) => g.files).filter((f) => picked.has(f.id)).map((f) => [f.id, f])).values()];
   const emptied = (groups ?? []).filter((g) => g.files.every((f) => picked.has(f.id))).length;
   const remove = async (files: Copy[]) => {
     setBusy(true);
@@ -131,7 +131,7 @@ export function Dupes({ onClose, trash }: Props) {
         ))}
         {spare > 0 && <button className="button" disabled={busy} onClick={pickSpare}>Select {spare.toLocaleString()} spare exact copies</button>}
         {picked.size > 0 && <button className="button" disabled={busy} onClick={() => { setPicked(new Set()); setAsking(false); }}>Unselect all</button>}
-        {picked.size > 0 && !asking && <button className="button" disabled={busy} onClick={() => setAsking(true)}>Move {picked.size.toLocaleString()} to trash</button>}
+        {picked.size > 0 && !asking && <button className="button" disabled={busy} onClick={() => setAsking(true)}>Move {picked.size.toLocaleString()} to trash, {bytes(chosen.reduce((sum, f) => sum + f.size, 0))}</button>}
         {asking && <button className="button primary" onClick={() => remove(chosen)}>Yes, trash {picked.size.toLocaleString()} {picked.size === 1 ? 'file' : 'files'}</button>}
         {asking && <button className="button" onClick={() => setAsking(false)}>Cancel</button>}
         <button className="button" onClick={onClose}>Close</button>
@@ -143,7 +143,7 @@ export function Dupes({ onClose, trash }: Props) {
         {groups && listed.length === 0 && <p className="text-(--dim)">{photos ? 'No similar photos found.' : 'No duplicates found.'}</p>}
         {listed.length > 0 && (
           <p className="m-0 text-sm text-(--dim)">
-            {exact.length.toLocaleString()} sets of exact copies and {(listed.length - exact.length).toLocaleString()} sets of look-alike pictures. Tap a file to select it. Check look-alikes before you delete any.
+            {exact.length.toLocaleString()} {exact.length === 1 ? 'set' : 'sets'} of exact copies and {(listed.length - exact.length).toLocaleString()} {listed.length - exact.length === 1 ? 'set' : 'sets'} of look-alike pictures. Tap a file to select it. Check look-alikes before you delete any.
           </p>
         )}
         {listed.slice(0, shown).map((g) => {
@@ -153,7 +153,7 @@ export function Dupes({ onClose, trash }: Props) {
           const kept = left.length === 1 ? left[0]! : null;
           return (
           <section key={`${g.exact}-${g.files[0]!.id}`} style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 200px' }}>
-            <h2 className="m-0 mb-2 text-sm font-semibold">
+            <h2 className="m-0 mb-1 py-1 text-sm font-semibold sticky -top-3 z-10 bg-(--bg)">
               {g.files.length} {g.exact ? 'exact copies' : 'look alike'} · {g.same_folder ? 'same folder' : 'different folders'} · {bytes(g.files[0]!.size)} each{g.exact ? '' : ' (about)'}
             </h2>
             <div className="flex flex-wrap items-center gap-2 mb-2 text-sm">
@@ -174,6 +174,8 @@ export function Dupes({ onClose, trash }: Props) {
                       {kept?.id === f.id && <span className="block font-semibold text-(--accent)">Keeping this one</span>}
                       <span className="block truncate font-medium">{picked.has(f.id) ? '✓ ' : ''}{fileName(f.path)}</span>
                       <span className="block truncate text-(--dim)">{folderOf(f.path)}</span>
+                      <span className="block truncate text-(--dim)">{shortDate(f.modified)}</span>
+                      {!g.exact && <span className="block">Look alike, check first</span>}
                     </span>
                   </button>
                   <button className={`button w-full mt-1 ${deleting === f.id ? 'primary' : ''}`} disabled={busy} onClick={() => (deleting === f.id ? remove([f]) : setDeleting(f.id))}>

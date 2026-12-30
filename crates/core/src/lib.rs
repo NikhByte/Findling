@@ -632,8 +632,8 @@ impl Index {
     pub fn failed_paths(&self, limit: usize) -> Result<Vec<String>> {
         Ok(self
             .db
-            .prepare("SELECT path FROM files WHERE failed > 0 ORDER BY path LIMIT ?1")?
-            .query_map([limit as i64], |r| r.get(0))?
+            .prepare("SELECT path FROM files WHERE failed = ?1 ORDER BY path LIMIT ?2")?
+            .query_map(params![FAILED_READ, limit as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 

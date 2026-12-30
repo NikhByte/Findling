@@ -809,6 +809,7 @@ fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start()
     assert_eq!(index.failed_count().unwrap(), 2);
     assert_eq!(index.slow_count().unwrap(), 1);
     assert_eq!(index.slow_paths(10).unwrap(), vec![slow.to_str().unwrap().to_owned()]);
+    assert_eq!(index.failed_paths(10).unwrap(), vec![broken.to_str().unwrap().to_owned()], "the slow one has its own list");
     // Starting again gives the broken file another try, but not the slow one.
     index.retry_failed().unwrap();
     let report = refresh(&mut index);

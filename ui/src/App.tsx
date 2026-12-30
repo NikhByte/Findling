@@ -12,7 +12,8 @@ import { isFilter, tokens } from './queryTokens';
 import { useStored } from './stored';
 import { Highlight } from './Highlight';
 import { Home } from './Home';
-import { Suggestions, remember, useSuggestions, complete } from './Suggest';
+import { Suggestions, remember, useSuggestions, complete, offers } from './Suggest';
+import { Menu, MenuItem } from './Menu';
 import { PreviewPane } from './PreviewPane';
 import { Settings } from './Settings';
 import { Sidebar, type Scope } from './Sidebar';
@@ -100,6 +101,11 @@ export default function App() {
   // What the search box held right after the last paste into it.
   const pasted = useRef<string | null>(null);
   const suggestions = useSuggestions(query);
+  const offered = dropdown && !showSettings ? offers(query, suggestions) : [];
+  // The suggestion the arrow keys are on.
+  const [offer, setOffer] = useState(-1);
+  useEffect(() => setOffer(-1), [query, dropdown, suggestions]);
+  const takeOffer = (next: string) => { setQuery(next); setDropdown(false); input.current?.focus(); };
 
   const report = useCallback((e: unknown) => setError(String(e)), []);
   const reload = useCallback(() => {
@@ -238,6 +244,10 @@ export default function App() {
   const copyPath = () => {
     const path = card?.path;
     if (path) navigator.clipboard.writeText(path).then(() => say('Path copied')).catch(report);
+  };
+  const copyFolder = () => {
+    const path = card?.path;
+    if (path) navigator.clipboard.writeText(path.slice(0, path.lastIndexOf('/')) || '/').then(() => say('Folder path copied')).catch(report);
   };
   const copyImage = () =>
     preview &&
@@ -549,6 +559,7 @@ export default function App() {
         onCopySource={() => copy(true)}
         copied={copied}
         onCopyPath={copyPath}
+        onCopyFolder={copyFolder}
         onCopyImage={copyImage}
         onTrash={() => setTrashing(preview.id)}
         onBack={grid ? () => setViewing(false) : undefined}
@@ -619,13 +630,31 @@ export default function App() {
             ref={input}
             autoFocus
             aria-label="Search"
+            role="combobox"
+            aria-expanded={offered.length > 0}
+            aria-controls="offers"
+            aria-activedescendant={offer >= 0 ? `offer-${offer}` : undefined}
             placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
             value={query}
             onChange={(e) => { stepping.current = false; if ((e.nativeEvent as InputEvent).inputType === 'insertFromPaste') pasted.current = e.target.value; setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
             onClick={() => { stepping.current = false; setDropdown(true); }}
             onBlur={() => setDropdown(false)}
             onKeyDown={(e) => {
-              if (e.key === 'Tab' && suggestions.length && !e.shiftKey) {
+              const plain = !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+              if (offered.length && plain && ((e.key === 'ArrowDown' && offer < offered.length - 1) || (e.key === 'ArrowUp' && offer >= 0))) {
+                // Past the last one, Down goes on to the results as usual.
+                e.preventDefault();
+                e.stopPropagation();
+                setOffer(offer + (e.key === 'ArrowDown' ? 1 : -1));
+              } else if (e.key === 'Enter' && plain && offered[offer] !== undefined) {
+                e.preventDefault();
+                e.stopPropagation();
+                takeOffer(offered[offer]);
+              } else if (e.key === 'Escape' && offered.length) {
+                // One step back: the list closes, and what was typed stays.
+                e.stopPropagation();
+                setDropdown(false);
+              } else if (e.key === 'Tab' && suggestions.length && !e.shiftKey) {
                 e.preventDefault();
                 setQuery(complete(query, suggestions[0]));
               } else if (e.key === 'Enter') {
@@ -638,7 +667,7 @@ export default function App() {
             className="w-full bg-transparent text-base outline-none! px-1"
           />
           {dropdown && !showSettings && (
-            <Suggestions query={query} words={suggestions} onPick={(next) => { setQuery(next); setDropdown(false); input.current?.focus(); }} />
+            <Suggestions query={query} words={suggestions} items={offered} at={offer} onPick={takeOffer} />
           )}
         </div>
         </div>
@@ -653,18 +682,26 @@ export default function App() {
           <option value="oldest">Oldest</option>
           <option value="name">Name</option>
         </select>
-        <button
-          className={`button ${group ? 'on' : ''}`}
-          aria-pressed={group}
-          title="Fold near-identical screenshots into one result"
-          onClick={() => setting('group', String(!group))}
-        >
-          ≈ Group
-        </button>
         <div className="flex">
           <button className={`button rounded-r-none! ${grid ? '' : 'on'}`} aria-pressed={!grid} onClick={() => setting('view', 'list')}>List</button>
           <button className={`button rounded-l-none! ${grid ? 'on' : ''}`} aria-pressed={grid} onClick={() => setting('view', 'grid')}>Grid</button>
         </div>
+        <Menu label="View" stay>
+          <MenuItem on={group} onClick={() => setting('group', String(!group))}>Fold near-identical pictures into one</MenuItem>
+          <MenuItem on={lookalikes !== 'off'} onClick={() => setLookalikes(lookalikes === 'off' ? 'on' : 'off')}>Include pictures that look like the words</MenuItem>
+          <div className="border-t border-(--line) mt-1 pt-1 flex flex-col">
+            {grid ? (
+              <label className="flex items-center gap-2 px-3 py-1.5 text-xs">
+                Picture size
+                <input type="range" min={140} max={360} step={10} value={tile} onChange={(e) => setTile(Number(e.target.value))} className="flex-1 accent-(--accent)" />
+              </label>
+            ) : (
+              [['compact', 'Small results'], ['comfortable', 'Medium results'], ['large', 'Large results']].map(([id, label]) => (
+                <MenuItem key={id} on={density === id} onClick={() => setDensity(id)}>{label}</MenuItem>
+              ))
+            )}
+          </div>
+        </Menu>
         <button className={`button ${showSettings ? 'on' : ''}`} aria-pressed={showSettings} onClick={() => setShowSettings((v) => !v)}>⚙ Settings</button>
       </header>
 
@@ -719,14 +756,6 @@ export default function App() {
                 </button>
               )}
               <span className="ml-auto flex items-center gap-2 text-(--dim)">
-                <button
-                  aria-pressed={lookalikes !== 'off'}
-                  title="Also list pictures that look like the words you typed, mixed in with the files that contain them"
-                  onClick={() => setLookalikes(lookalikes === 'off' ? 'on' : 'off')}
-                  className={`rounded-md border border-(--line) px-2 py-0.5 cursor-pointer ${lookalikes !== 'off' ? 'on' : ''}`}
-                >
-                  Look-alike pictures
-                </button>
                 {(scored || minScore > 0) && (
                   <span className="flex items-center gap-1">
                     Relevance
@@ -740,18 +769,6 @@ export default function App() {
                         {hidden} weaker {hidden === 1 ? 'match' : 'matches'} hidden · show
                       </button>
                     )}
-                  </span>
-                )}
-                {grid ? (
-                  <label className="flex items-center gap-1.5">
-                    Size
-                    <input type="range" min={140} max={360} step={10} value={tile} onChange={(e) => setTile(Number(e.target.value))} className="w-24 accent-(--accent)" />
-                  </label>
-                ) : (
-                  <span className="flex rounded-md overflow-hidden border border-(--line)">
-                    {[['compact', 'S'], ['comfortable', 'M'], ['large', 'L']].map(([id, label]) => (
-                      <button key={id} title={`${id} results`} aria-pressed={density === id} onClick={() => setDensity(id)} className={`px-2 py-0.5 cursor-pointer ${density === id ? 'on' : ''}`}>{label}</button>
-                    ))}
                   </span>
                 )}
               </span>
@@ -941,7 +958,13 @@ export default function App() {
             {undo.length === 1 ? 'Moved to the trash.' : `Moved ${undo.length} files to the trash.`}{' '}
             <button
               className="underline cursor-pointer text-(--accent)"
-              onClick={() => Promise.all(undo.map((path) => invoke('undo_trash', { path }))).then(() => { setUndo(null); say("Put back. It will show in the results in a moment."); reload(); }).catch(report)}
+              onClick={() => invoke<string[]>('undo_trash', { paths: undo }).then((left) => {
+                setUndo(null);
+                const back = undo.length - left.length;
+                if (back > 0) say(back === 1 ? 'Put back. It will show in the results in a moment.' : `Put ${back} files back. They will show in the results in a moment.`);
+                if (left.length > 0) report(`Could not put back ${left.length === 1 ? tilde(left[0]!) : `${left.length} files`}. Look in your Trash folder.`);
+                reload();
+              }).catch(report)}
             >
               Undo
             </button>

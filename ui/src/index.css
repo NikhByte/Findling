@@ -170,6 +170,7 @@ input[type='checkbox']:checked {
   background: color-mix(in srgb, var(--accent) 20%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
 }
+mark.current { outline: 2px solid var(--accent); outline-offset: 1px; }
 mark[data-t='1'] { background: color-mix(in srgb, var(--m1) 30%, transparent); }
 .hit-box[data-t='1'] { --c: var(--m1); }
 mark[data-t='2'] { background: color-mix(in srgb, var(--m2) 30%, transparent); }

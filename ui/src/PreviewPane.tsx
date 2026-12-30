@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { bytes, fileName, folderName, fades, shortDate, type Preview } from './api';
 import { Details } from './Details';
 import { Highlight } from './Highlight';
@@ -18,6 +18,7 @@ interface Props {
   onCopySource: () => void;
   copied: boolean;
   onCopyPath: () => void;
+  onCopyFolder: () => void;
   onCopyImage: () => void;
   onTrash: () => void;
   onBack?: () => void;
@@ -25,7 +26,7 @@ interface Props {
   result?: { at: number; of: number; step: (by: number) => void };
 }
 
-export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, onCopy, onCopySource, copied, onCopyPath, onCopyImage, onTrash, onBack, result }: Props) {
+export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, onCopy, onCopySource, copied, onCopyPath, onCopyFolder, onCopyImage, onTrash, onBack, result }: Props) {
   // 'width' and 'height' fit the picture to the window; a number is a percentage of its real size.
   // Only Width or Height is remembered. A zoom level applies to the picture it was set on, so the
   // next picture always opens fitted and never inherits a tiny or huge size.
@@ -69,17 +70,32 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
     setDrag(null);
   };
 
+  // In a text the matches are the marked words themselves, in the order they are read.
+  const [marked, setMarked] = useState<HTMLElement[]>([]);
+  const wordList = words.join('\n');
+  useLayoutEffect(() => {
+    setMarked(preview.kind === 'text' ? [...(scroller.current?.querySelectorAll('mark') ?? [])] : []);
+  }, [preview, wordList]);
+  useEffect(() => {
+    const mark = marked[matchAt];
+    mark?.classList.add('current');
+    return () => mark?.classList.remove('current');
+  }, [marked, matchAt]);
+  const matches = preview.kind === 'text' ? marked.length : preview.marks.length;
+  // Only a part of a very long text is shown, so there may be more matches in the rest.
+  const partly = preview.kind === 'text' && preview.lines.length >= 3000;
+
   const showMatch = () => {
-    const mark = marks.current[matchAt] ?? first.current;
+    const mark = marks.current[matchAt] ?? marked[matchAt] ?? first.current;
     if (mark) mark.scrollIntoView({ block: 'center', inline: 'center' });
     else scroller.current?.scrollTo(0, 0);
   };
-  useEffect(() => setMatchAt(0), [preview]);
+  useEffect(() => setMatchAt(0), [preview, wordList]);
   useEffect(() => {
     setZoomed(false);
     setPercent(100);
   }, [preview.path]);
-  useEffect(showMatch, [preview, fit, percent, matchAt]);
+  useEffect(showMatch, [preview, fit, percent, matchAt, marked]);
 
   const zoom = (factor: number) => {
     const shown = picture.current;
@@ -88,8 +104,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
     setFit('percent');
   };
   const step = (by: number) => {
-    const count = preview.marks.length;
-    if (count > 0) setMatchAt((now) => (now + by + count) % count);
+    if (matches > 0) setMatchAt((now) => (now + by + matches) % matches);
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -119,7 +134,11 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
             <button className="button" aria-label="Previous page" disabled={preview.page <= 1} onClick={() => onPage(preview.page - 1)}>‹</button>
             <span className="whitespace-nowrap">
               {preview.page} / {preview.page_count}
-              {preview.match_pages.length > 0 && ` · found on ${preview.match_pages.slice(0, 4).join(', ')}${preview.match_pages.length > 4 ? '…' : ''}`}
+              {preview.match_pages.length > 0 && ' · found on '}
+              {preview.match_pages.slice(0, 4).map((page) => (
+                <button key={page} className="underline cursor-pointer text-(--accent) px-1.5 py-1.5" aria-label={`Go to page ${page}`} onClick={() => onPage(page)}>{page}</button>
+              ))}
+              {preview.match_pages.length > 4 && '…'}
             </span>
             <button className="button" aria-label="Next page" disabled={preview.page >= preview.page_count} onClick={() => onPage(preview.page + 1)}>›</button>
           </div>
@@ -135,11 +154,11 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
             <button className="button" aria-label="Next result" disabled={result.at >= result.of - 1} onClick={() => result.step(1)}>›</button>
           </div>
         )}
-        {preview.marks.length > 0 && (
+        {matches > 0 && (
           <div className="flex items-center gap-1.5 text-xs text-(--dim)" title="Jump between the places in this file where your words are found. F3 and Shift+F3 do the same.">
-            <button className="button" aria-label="Previous match in this file" disabled={preview.marks.length < 2} onClick={() => step(-1)}>↑</button>
-            <span className="whitespace-nowrap">match {matchAt + 1} / {preview.marks.length}</span>
-            <button className="button" aria-label="Next match in this file" disabled={preview.marks.length < 2} onClick={() => step(1)}>↓</button>
+            <button className="button" aria-label="Previous match in this file" disabled={matches < 2} onClick={() => step(-1)}>↑</button>
+            <span className="whitespace-nowrap">match {matchAt + 1} / {matches}{partly && '+'}</span>
+            <button className="button" aria-label="Next match in this file" disabled={matches < 2} onClick={() => step(1)}>↓</button>
           </div>
         )}
         {preview.image && (
@@ -161,6 +180,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
           <MenuItem onClick={onCopySource} disabled={!preview.text}>Copy text with source (Ctrl+Shift+C)</MenuItem>
           {preview.image && <MenuItem onClick={onCopyImage}>Copy image</MenuItem>}
           <MenuItem onClick={onCopyPath}>Copy path</MenuItem>
+          <MenuItem onClick={onCopyFolder}>Copy folder path</MenuItem>
         </Menu>
         <button className="button" onClick={() => onOpen(true)}>Folder</button>
         <button className="button" onClick={onTrash}>Trash</button>

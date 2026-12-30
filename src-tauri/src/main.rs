@@ -35,6 +35,13 @@ fn open_index() -> Reply<Index> {
     Index::open(&default_db_path().map_err(fail)?).map_err(fail)
 }
 
+/// What the index takes on disk, with the changes that wait beside it to be merged in.
+fn index_size(db: &Path) -> u64 {
+    let mut waiting = db.as_os_str().to_owned();
+    waiting.push("-wal");
+    [db, Path::new(&waiting)].iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).sum()
+}
+
 fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(bytes))
 }
@@ -405,7 +412,7 @@ async fn overview(indexer: State<'_, Indexer>, folders: State<'_, FolderList>) -
         skipped_photos: index.setting("skipped_photos").map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0),
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         autostart: platform::autostart_enabled(),
-        index_bytes: std::fs::metadata(&db).map_or(0, |m| m.len()),
+        index_bytes: index_size(&db),
         index_free_bytes: index.sizes().map_or(0, |s| s.1),
         data_dir: db.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
     })
@@ -526,24 +533,33 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
     Ok(Crop { image: data_url("image/jpeg", jpeg.get_ref()), marks: inside })
 }
 
-/// Brings a trashed file back to where it was.
+/// Brings trashed files back to where they were, and answers with those that could not be.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[tauri::command]
-async fn undo_trash(path: String, indexer: State<'_, Indexer>) -> Reply<()> {
+async fn undo_trash(paths: Vec<String>, indexer: State<'_, Indexer>) -> Reply<Vec<String>> {
     use trash::os_limited::{list, restore_all};
-    let mut found: Vec<_> = list().map_err(fail)?.into_iter().filter(|i| i.original_path().to_string_lossy() == path).collect();
-    found.sort_by_key(|i| i.time_deleted);
-    let newest = found.pop().ok_or("it is no longer in the trash. Look for it in your Trash folder.")?;
-    restore_all([newest]).map_err(|e| format!("Could not put it back: {e}. Look for it in your Trash folder."))?;
-    // The file left the index when it was trashed, so it has to be read again to show up in the results.
-    indexer.rescan();
-    Ok(())
+    // The newest of each path, as the same file may have been trashed before.
+    let mut newest = HashMap::new();
+    for item in list().map_err(fail)? {
+        let path = item.original_path().to_string_lossy().into_owned();
+        if newest.get(&path).is_none_or(|kept: &trash::TrashItem| kept.time_deleted <= item.time_deleted) {
+            newest.insert(path, item);
+        }
+    }
+    let count = paths.len();
+    // One at a time, so a file that cannot go back does not hold up the others.
+    let left: Vec<String> = paths.into_iter().filter(|p| newest.remove(p).is_none_or(|item| restore_all([item]).is_err())).collect();
+    if left.len() < count {
+        // They left the index when they were trashed, so they have to be read again to show up in the results.
+        indexer.rescan();
+    }
+    Ok(left)
 }
 
 /// macOS gives no way to list or restore the trash from here; the file stays in the Trash.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[tauri::command]
-async fn undo_trash(_path: String) -> Reply<()> {
+async fn undo_trash(_paths: Vec<String>) -> Reply<Vec<String>> {
     Err("Restore it from the Trash in Finder".into())
 }
 
@@ -703,10 +719,17 @@ fn open_main(app: tauri::AppHandle) {
     }
 }
 
-/// Paths of the files that could not be read.
+#[derive(Serialize)]
+struct Unread {
+    failed: Vec<String>,
+    slow: Vec<String>,
+}
+
+/// Paths of the files that could not be read, and of those skipped because they took too long.
 #[tauri::command]
-async fn unreadable() -> Reply<Vec<String>> {
-    open_index()?.failed_paths(200).map_err(fail)
+async fn unreadable() -> Reply<Unread> {
+    let index = open_index()?;
+    Ok(Unread { failed: index.failed_paths(200).map_err(fail)?, slow: index.slow_paths(200).map_err(fail)? })
 }
 
 /// A plain-text report for a bug report: versions, counts and settings. No file names or contents.
@@ -731,7 +754,7 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
         std::env::consts::ARCH,
         index.roots().map_err(fail)?.len(),
         counts.all, counts.image, counts.pdf, counts.text, counts.failed, counts.slow,
-        std::fs::metadata(&db).map_or(0, |m| m.len()),
+        index_size(&db),
         status.memory_mb,
         status.memory_resets,
         if status.paused && status.user_paused { "paused by the user" } else if status.paused { "paused on battery" } else if status.indexing { "in progress" } else { "idle" },

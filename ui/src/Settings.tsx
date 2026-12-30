@@ -36,11 +36,11 @@ const Toggle = ({ label, hint, on, onChange }: { label: string; hint: string; on
 const KEYS = [
   ['Type', 'Search'],
   ['Tab', 'Complete the word being typed'],
-  ['↑ ↓', 'Move between results'],
+  ['↑ ↓', 'Move between results, or through the suggestions while they are open'],
   ['Alt+← Alt+→', 'Previous or next result, also while typing'],
   ['Space', 'Quick look at the selected file, when the search box is empty'],
   ['Ctrl+Space', 'Quick look at any time'],
-  ['F3, Shift+F3', 'Next or previous match in a picture or PDF'],
+  ['F3, Shift+F3', 'Next or previous match in the file'],
   ['Enter', 'Open the file'],
   ['Ctrl+Enter', 'Open its folder'],
   ['Ctrl+C', 'Copy the text, or the picked lines'],
@@ -55,7 +55,7 @@ const KEYS = [
 
 export function Settings({ overview, version, onClose, onSetting, onAutostart, onAdd, onRemoveRoot, onRestore, onRescan, onOpenData }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
-  const [unreadable, setUnreadable] = useState<string[] | null>(null);
+  const [unreadable, setUnreadable] = useState<{ failed: string[]; slow: string[] } | null>(null);
   const [shrink, setShrink] = useState<{ state: 'idle' | 'working' | 'done' | 'failed'; text?: string }>({ state: 'idle' });
   const shrinkIndex = () => {
     setShrink({ state: 'working' });
@@ -237,16 +237,23 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           <div className="flex flex-wrap gap-2">
             <CopyButton label="Copy diagnostics" text={() => invoke<string>('diagnostics')} />
             {overview.counts.failed + overview.counts.slow > 0 && (
-              <button className="button" onClick={() => (unreadable ? setUnreadable(null) : invoke<string[]>('unreadable').then(setUnreadable).catch(() => {}))}>
-                {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed + overview.counts.slow} unreadable files`}
+              <button className="button" onClick={() => (unreadable ? setUnreadable(null) : invoke<{ failed: string[]; slow: string[] }>('unreadable').then(setUnreadable).catch(() => {}))}>
+                {unreadable ? 'Hide files that were not read' : `Show files that were not read (${overview.counts.failed + overview.counts.slow})`}
               </button>
             )}
           </div>
-          {unreadable && (
-            <ul className="selectable max-h-40 overflow-auto font-mono text-xs space-y-0.5">
-              {unreadable.map((p) => <li key={p} className="truncate" title={p}>{tilde(p)}</li>)}
-            </ul>
-          )}
+          {unreadable && [
+            { title: 'Could not be read', hint: 'These may be damaged, empty or locked with a password. They are tried again each time Findling starts.', paths: unreadable.failed },
+            { title: 'Skipped as too slow', hint: '“Read everything again” above gives these one more try.', paths: unreadable.slow },
+          ].filter((list) => list.paths.length > 0).map((list) => (
+            <div key={list.title} className="space-y-1">
+              <h3 className="font-semibold">{list.title}</h3>
+              <p className="text-(--dim)">{list.hint}</p>
+              <ul className="selectable max-h-40 overflow-auto font-mono text-xs space-y-0.5">
+                {list.paths.map((p) => <li key={p} className="truncate" title={p}>{tilde(p)}</li>)}
+              </ul>
+            </div>
+          ))}
         </Section>
 
         <Section title="Privacy and what is installed">

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Menu, MenuItem } from './Menu';
-import { filters, hasToken, remove, setFilter, toggle, valueOf } from './queryTokens';
+import { filters, hasToken, isFilter, remove, setFilter, toggle, tokens, valueOf } from './queryTokens';
 
 interface Props {
   query: string;
@@ -91,6 +91,9 @@ export function FilterBar({ query, onChange }: Props) {
           <button className="cursor-pointer px-1 opacity-80 hover:opacity-100" aria-label={`Remove ${token}`} onClick={() => onChange(remove(query, token))}>×</button>
         </span>
       ))}
+      {filters(query).length > 1 && (
+        <button className="underline cursor-pointer text-(--dim) hover:text-(--accent)" onClick={() => onChange(tokens(query).filter((t) => !isFilter(t)).join(' '))}>Remove the filters</button>
+      )}
     </>
   );
 }
