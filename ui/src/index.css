@@ -8,7 +8,9 @@
   --line: #e7e2da;
   --ink: #1d1b18;
   --dim: #6b655c;
-  --accent: #d9480f;
+  --accent: #cc430e;
+  /* Text on a solid accent: at least 4.5 to 1 in both themes. */
+  --on-accent: #ffffff;
 }
 
 /* Set by the app from the chosen theme. */
@@ -24,6 +26,7 @@
     --ink: #eeeae3;
     --dim: #9d968b;
     --accent: #ff7a3d;
+    --on-accent: #1d1b18;
     --m3: #e0a43a;
   }
 }
@@ -78,7 +81,7 @@ mark {
 .button:active:not(:disabled) { transform: scale(0.97); }
 .button:disabled { opacity: 0.4; cursor: default; }
 /* The one action of a place: solid. Everything that is only switched on uses `.on`. */
-.button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+.button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 500; }
 .button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, black); border-color: transparent; }
 
 /* A control that is switched on or chosen: a tint and a ring, so a row of them does not shout like the main action. */
@@ -118,6 +121,7 @@ mark {
   --ink: #eeeae3;
   --dim: #9d968b;
   --accent: #ff7a3d;
+  --on-accent: #1d1b18;
   --m3: #e0a43a;
 }
 

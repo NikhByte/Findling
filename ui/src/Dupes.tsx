@@ -131,8 +131,8 @@ export function Dupes({ onClose, trash }: Props) {
         ))}
         {spare > 0 && <button className="button" disabled={busy} onClick={pickSpare}>Select {spare.toLocaleString()} spare exact copies</button>}
         {picked.size > 0 && <button className="button" disabled={busy} onClick={() => { setPicked(new Set()); setAsking(false); }}>Unselect all</button>}
-        {picked.size > 0 && !asking && <button className="button on" disabled={busy} onClick={() => setAsking(true)}>Move {picked.size.toLocaleString()} to trash</button>}
-        {asking && <button className="button on" onClick={() => remove(chosen)}>Yes, trash {picked.size.toLocaleString()} {picked.size === 1 ? 'file' : 'files'}</button>}
+        {picked.size > 0 && !asking && <button className="button" disabled={busy} onClick={() => setAsking(true)}>Move {picked.size.toLocaleString()} to trash</button>}
+        {asking && <button className="button primary" onClick={() => remove(chosen)}>Yes, trash {picked.size.toLocaleString()} {picked.size === 1 ? 'file' : 'files'}</button>}
         {asking && <button className="button" onClick={() => setAsking(false)}>Cancel</button>}
         <button className="button" onClick={onClose}>Close</button>
       </div>
@@ -176,7 +176,7 @@ export function Dupes({ onClose, trash }: Props) {
                       <span className="block truncate text-(--dim)">{folderOf(f.path)}</span>
                     </span>
                   </button>
-                  <button className={`button w-full mt-1 ${deleting === f.id ? 'on' : ''}`} disabled={busy} onClick={() => (deleting === f.id ? remove([f]) : setDeleting(f.id))}>
+                  <button className={`button w-full mt-1 ${deleting === f.id ? 'primary' : ''}`} disabled={busy} onClick={() => (deleting === f.id ? remove([f]) : setDeleting(f.id))}>
                     {deleting === f.id ? 'Yes, delete' : 'Delete'}
                   </button>
                 </li>

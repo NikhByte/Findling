@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { dragFile, dragFiles, duration, pausedText, slowNote, fileName, folderName, shortFolder, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
+import { COPIED_MS } from './CopyButton';
 import { FilterBar } from './FilterBar';
 import { Grid, Tick } from './Grid';
 import { Dupes } from './Dupes';
@@ -212,6 +213,7 @@ export default function App() {
     };
   }, [selected, terms, page, modified, previewing, report]);
 
+  const copiedTimer = useRef(0);
   const noticeTimer = useRef(0);
   const say = (text: string) => {
     setNotice(text);
@@ -227,7 +229,11 @@ export default function App() {
       const where = preview.page_count > 1 ? `, page ${preview.page}` : '';
       text = text.trimEnd() + `\n\n(${fileName(preview.path)}${where})`;
     }
-    if (text) navigator.clipboard.writeText(text).then(() => setCopied(true)).catch(report);
+    if (text) navigator.clipboard.writeText(text).then(() => {
+      setCopied(true);
+      window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => setCopied(false), COPIED_MS);
+    }).catch(report);
   };
   const copyPath = () => {
     const path = card?.path;
@@ -379,7 +385,7 @@ export default function App() {
   const reached = cards.reduce((n, c) => n + 1 + c.similar, 0) + hidden >= limit;
   // The bar shown above the results while several are picked; it is the same in the list and in the grid.
   const selectionBar = checked.length > 0 && (
-    <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-white text-xs">
+    <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-(--accent) text-(--on-accent) text-xs">
       <span className="font-medium">{checked.length} selected{checked.length < cards.length && ` of ${cards.length}`}</span>
       {bulkTrash ? (
         <>
@@ -831,7 +837,7 @@ export default function App() {
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
                                   <span className={`truncate flex-1 font-medium ${SIZES[density]?.name ?? 'text-sm'}`}><Highlight text={fileName(item.path)} words={item.terms} /></span>
-                                  {item.score !== null && item.score >= 70 && <span className={`shrink-0 rounded-full px-1.5 text-[11px] font-semibold ${item.score >= 90 ? 'bg-(--accent) text-white' : 'border border-(--accent) text-(--accent)'}`}>{item.score >= 90 ? 'Best pick' : 'Strong'}</span>}
+                                  {item.score !== null && item.score >= 70 && <span className={`shrink-0 rounded-full px-1.5 text-[11px] font-semibold ${item.score >= 90 ? 'bg-(--accent) text-(--on-accent)' : 'border border-(--accent) text-(--accent)'}`}>{item.score >= 90 ? 'Best pick' : 'Strong'}</span>}
                                   {item.score !== null && <span title="Match, compared with the best result" className="shrink-0 rounded-full border border-(--line) bg-(--soft) px-1.5 text-[11px] tabular-nums">{item.score}%</span>}
                                 </div>
                                 <div className={`text-(--dim) ${SIZES[density]?.snippet ?? SIZES.comfortable.snippet}`}><Highlight text={item.snippet} words={item.terms} /></div>

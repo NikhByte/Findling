@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useState, type ReactNode } from 'react';
+import { CopyButton } from './CopyButton';
 import { bytes, slowNote, tilde, type Overview } from './api';
 
 interface Props {
@@ -34,11 +35,18 @@ const Toggle = ({ label, hint, on, onChange }: { label: string; hint: string; on
 
 const KEYS = [
   ['Type', 'Search'],
+  ['Tab', 'Complete the word being typed'],
   ['↑ ↓', 'Move between results'],
+  ['Alt+← Alt+→', 'Previous or next result, also while typing'],
+  ['Space', 'Quick look at the selected file, when the search box is empty'],
+  ['Ctrl+Space', 'Quick look at any time'],
+  ['F3, Shift+F3', 'Next or previous match in a picture or PDF'],
   ['Enter', 'Open the file'],
   ['Ctrl+Enter', 'Open its folder'],
   ['Ctrl+C', 'Copy the text, or the picked lines'],
   ['Ctrl+Shift+C', 'Copy them followed by the file name and page'],
+  ['Ctrl+A', 'Select every file that matches'],
+  ['Ctrl+V', 'Add files or folders copied in a file manager'],
   ['Ctrl+Delete', 'Move the file to the trash'],
   ['Ctrl+G', 'Switch between list and grid'],
   ['Ctrl+,', 'Settings'],
@@ -47,7 +55,6 @@ const KEYS = [
 
 export function Settings({ overview, version, onClose, onSetting, onAutostart, onAdd, onRemoveRoot, onRestore, onRescan, onOpenData }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
-  const [diagnosed, setDiagnosed] = useState(false);
   const [unreadable, setUnreadable] = useState<string[] | null>(null);
   const [shrink, setShrink] = useState<{ state: 'idle' | 'working' | 'done' | 'failed'; text?: string }>({ state: 'idle' });
   const shrinkIndex = () => {
@@ -167,7 +174,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           <p>In GNOME Settings, open Keyboard, then Custom Shortcuts, add one and paste this command:</p>
           <div className="flex gap-2 items-center">
             <code className="selectable bg-(--soft) rounded px-2 py-1 break-all">{overview.program}</code>
-            <button className="button" onClick={() => navigator.clipboard.writeText(overview.program)}>Copy</button>
+            <CopyButton text={overview.program} />
           </div>
         </Section>
 
@@ -228,9 +235,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           </p>
           <p className="text-(--dim)">If something is wrong, this copies a short report to paste into a bug report: versions, counts and settings. It has no file names and no file contents, and nothing is sent anywhere.</p>
           <div className="flex flex-wrap gap-2">
-            <button className="button" onClick={() => invoke<string>('diagnostics').then((t) => navigator.clipboard.writeText(t)).then(() => setDiagnosed(true)).catch(() => {})}>
-              {diagnosed ? 'Copied' : 'Copy diagnostics'}
-            </button>
+            <CopyButton label="Copy diagnostics" text={() => invoke<string>('diagnostics')} />
             {overview.counts.failed + overview.counts.slow > 0 && (
               <button className="button" onClick={() => (unreadable ? setUnreadable(null) : invoke<string[]>('unreadable').then(setUnreadable).catch(() => {}))}>
                 {unreadable ? 'Hide unreadable files' : `Show ${overview.counts.failed + overview.counts.slow} unreadable files`}

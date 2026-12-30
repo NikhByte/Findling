@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
+import { CopyButton } from './CopyButton';
 
 interface Found {
   kind: 'link' | 'email' | 'amount' | 'date' | 'reference';
@@ -18,7 +19,6 @@ const TITLES: Record<Found['kind'], [string, string]> = {
 export function Details({ id }: { id: number }) {
   const [found, setFound] = useState<Found[]>([]);
   const [open, setOpen] = useState(false);
-  const [copied, setCopied] = useState<string | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -40,12 +40,6 @@ export function Details({ id }: { id: number }) {
     })
     .join(' · ');
 
-  const copy = (value: string) =>
-    navigator.clipboard.writeText(value).then(() => {
-      setCopied(value);
-      setTimeout(() => setCopied((c) => (c === value ? null : c)), 1500);
-    });
-
   return (
     <div className="border-b border-(--line) text-xs">
       <button className="flex w-full items-center gap-2 px-4 py-2 text-left text-(--dim) hover:text-(--ink)" onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -62,7 +56,7 @@ export function Details({ id }: { id: number }) {
                 .map((f) => (
                   <div key={f.value} className="flex items-center gap-2 py-0.5">
                     <span className="selectable min-w-0 flex-1 truncate font-mono" title={f.value}>{f.value}</span>
-                    <button className="button" onClick={() => copy(f.value)}>{copied === f.value ? 'Copied' : 'Copy'}</button>
+                    <CopyButton text={f.value} />
                   </div>
                 ))}
             </div>
