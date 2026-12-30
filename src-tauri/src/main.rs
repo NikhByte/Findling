@@ -8,6 +8,7 @@ mod provider;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use findling_core::extract::render_page;
@@ -67,6 +68,7 @@ struct Picked {
 
 /// Every file the search matches, not only the loaded ones. Look-alikes are listed one by one.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn select_all(
     query: String,
     kind: Option<String>,
@@ -77,21 +79,27 @@ async fn select_all(
     lookalikes: Option<bool>,
     indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Picked>> {
-    let hits = matches(query, kind, folder, sort, false, mode, partial, usize::MAX, lookalikes, &indexer)?;
+    let hits = matches(query, kind, folder, sort, false, mode, partial, true, usize::MAX, lookalikes, &indexer)?;
     let picked = hits.into_iter().map(|h| Picked { id: h.id, path: h.path, score: h.score }).collect();
-    // Thousands of thumbnails were read on the way; hand that memory back.
+    // Thousands of texts were read on the way; hand that memory back.
     platform::release_memory();
     Ok(picked)
 }
 
 #[tauri::command]
 async fn duplicates() -> Reply<Vec<findling_core::dupes::Group>> {
-    let groups = open_index()?.duplicates().map_err(fail);
-    platform::release_memory();
-    groups
+    // Files read before hashes existed are hashed first, which can take a while.
+    tauri::async_runtime::spawn_blocking(|| {
+        let groups = open_index()?.duplicates().map_err(fail);
+        platform::release_memory();
+        groups
+    })
+    .await
+    .map_err(fail)?
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn search(
     query: String,
     kind: Option<String>,
@@ -104,7 +112,7 @@ async fn search(
     lookalikes: Option<bool>,
     indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Card>> {
-    let hits = matches(query, kind, folder, sort, group, mode, partial, limit, lookalikes, &indexer)?;
+    let hits = matches(query, kind, folder, sort, group, mode, partial, false, limit, lookalikes, &indexer)?;
     Ok(hits
         .into_iter()
         .map(|h| Card {
@@ -135,6 +143,7 @@ fn matches(
     group: bool,
     mode: String,
     partial: bool,
+    bare: bool,
     limit: usize,
     lookalikes: Option<bool>,
     indexer: &Indexer,
@@ -150,7 +159,7 @@ fn matches(
         "phrase" => Mode::Phrase,
         _ => Mode::All,
     };
-    let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial };
+    let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), sort, group, mode, partial, bare };
     let mut index = open_index()?;
     // Meaning search is parked for a later version; see `indexer::MEANING_ENABLED`.
     if crate::indexer::MEANING_ENABLED && index.setting("meaning").map_err(fail)?.as_deref() != Some("off") {
@@ -160,8 +169,10 @@ fn matches(
     // Pictures that look like the words, merged into the text matches by place when sorted by best match,
     // and after them in any other order. Only for plain words, never for an
     // exact phrase, and only when the result bar's switch is on.
-    let plain = !query.contains(':') && !query.contains('"') && !query.contains('-') && query.trim().chars().count() >= 3;
-    if plain && lookalikes.unwrap_or(true) && !matches!(mode, Mode::Phrase) && kind.as_deref().map_or(true, |k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
+    // A hyphen inside a word is part of it; only `-word` leaves something out.
+    let leaves_out = query.split_whitespace().any(|w| w.len() > 1 && w.starts_with('-') && !w.starts_with("--"));
+    let plain = !query.contains(':') && !query.contains('"') && !leaves_out && query.trim().chars().count() >= 3;
+    if plain && lookalikes.unwrap_or(true) && !matches!(mode, Mode::Phrase) && kind.as_deref().is_none_or(|k| k == "image") && index.setting("pictures").map_err(fail)?.as_deref() != Some("off") {
         if let Some(clip) = indexer.clip() {
             index.set_clip(Some(clip));
             let pictures = index.pictures(&query, &scope).unwrap_or_default();
@@ -332,8 +343,33 @@ async fn word_counts(query: String, kind: Option<String>, folder: Option<String>
     open_index()?.word_counts(&query, &scope).map_err(fail)
 }
 
+/// The folder list goes through the path of every file, and the window asks for it every moment. So it is kept,
+/// with the connection that tells whether anything was saved since.
+#[derive(Default)]
+struct FolderList(Mutex<Option<(Index, i64, Vec<Folder>)>>);
+
+impl FolderList {
+    fn get(&self) -> Reply<Vec<Folder>> {
+        let mut kept = self.0.lock().map_err(fail)?;
+        if let Some((index, version, folders)) = &*kept {
+            if index.data_version().map_err(fail)? == *version {
+                return Ok(folders.clone());
+            }
+        }
+        let index = match kept.take() {
+            Some((index, ..)) => index,
+            None => open_index()?,
+        };
+        // Asked for before the list is made, so a change in between is noticed the next time.
+        let version = index.data_version().map_err(fail)?;
+        let folders = index.folders().map_err(fail)?;
+        *kept = Some((index, version, folders.clone()));
+        Ok(folders)
+    }
+}
+
 #[tauri::command]
-async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
+async fn overview(indexer: State<'_, Indexer>, folders: State<'_, FolderList>) -> Reply<Overview> {
     let index = open_index()?;
     let roots = index.roots().map_err(fail)?;
     let home = dirs::home_dir().unwrap_or_default();
@@ -356,7 +392,7 @@ async fn overview(indexer: State<'_, Indexer>) -> Reply<Overview> {
         .unwrap_or((0, 0));
     let db = default_db_path().map_err(fail)?;
     Ok(Overview {
-        folders: index.folders().map_err(fail)?,
+        folders: folders.get()?,
         excluded: index.excluded().map_err(fail)?,
         counts: index.counts().map_err(fail)?,
         saved: index.saved().map_err(fail)?,
@@ -514,8 +550,7 @@ async fn undo_trash(_path: String) -> Reply<()> {
 /// Puts the chosen files on the clipboard, so they can be pasted into a file manager.
 #[tauri::command]
 async fn copy_files(ids: Vec<i64>, app: tauri::AppHandle) -> Reply<usize> {
-    let index = open_index()?;
-    let paths = ids.into_iter().filter_map(|id| index.file(id).ok()).map(|f| PathBuf::from(f.path)).collect();
+    let paths = open_index()?.paths(&ids).map_err(fail)?;
     platform::copy_files(&app, paths)
 }
 
@@ -875,6 +910,7 @@ fn main() {
         .setup(|app| {
             let bundled = app.path().resource_dir().ok().map(|d| d.join("models"));
             app.manage(Indexer::start(bundled));
+            app.manage(FolderList::default());
             // Without a tray the app still works; closing then quits.
             let tray = add_tray(app).is_ok();
             app.manage(HasTray(tray));

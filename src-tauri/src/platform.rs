@@ -207,7 +207,7 @@ pub fn copy_files(app: &tauri::AppHandle, paths: Vec<PathBuf>) -> Reply<usize> {
         use gtk::{TargetEntry, TargetFlags};
         let uris: Vec<String> = paths
             .iter()
-            .map(|p| format!("file://{}", p.to_string_lossy().split('/').map(|part| urlencoding(part)).collect::<Vec<_>>().join("/")))
+            .map(|p| format!("file://{}", p.to_string_lossy().split('/').map(urlencoding).collect::<Vec<_>>().join("/")))
             .collect();
         let plain = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
         let count = paths.len();

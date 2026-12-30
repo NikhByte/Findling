@@ -120,6 +120,8 @@ HTML files are searched with their tags included.
 
 ## Building
 
+Needs Rust 1.95 or newer. Some Linux packages of Rust are older; [rustup](https://rustup.rs) has the current one.
+
 ```bash
 # system packages
 sudo apt install libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev poppler-utils

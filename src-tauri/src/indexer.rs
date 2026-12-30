@@ -97,15 +97,23 @@ fn too_hot(was: bool, temp: Option<f64>, load: Option<f64>) -> bool {
     temp.is_some_and(|t| t > max_temp) || load.is_some_and(|l| l > max_load)
 }
 
-/// Paused by the user, by heat or load, by the wish to keep reading to when the charger is in, or for work on the index itself.
-fn is_paused() -> bool {
-    if MAINTENANCE.load(Ordering::SeqCst) || HOT.load(Ordering::SeqCst) {
-        return true;
-    }
-    let on = |db: &std::path::Path, key: &str| findling_core::read_setting(db, key).map(|v| v.as_deref() == Some("true"));
+/// Whether the user paused reading, and whether it waits for the charger right now.
+fn switches() -> (bool, bool) {
+    let on = |v: &Option<String>| v.as_deref() == Some("true");
     default_db_path()
-        .and_then(|db| Ok(on(&db, "paused")? || (on(&db, "pause_on_battery")? && crate::platform::on_battery())))
-        .unwrap_or(false)
+        .and_then(|db| findling_core::read_settings(&db, ["paused", "pause_on_battery"]))
+        .map(|[paused, battery]| (on(&paused), on(&battery) && crate::platform::on_battery()))
+        .unwrap_or((false, false))
+}
+
+/// Paused by heat or load, or for work on the index itself.
+fn held_back() -> bool {
+    MAINTENANCE.load(Ordering::SeqCst) || HOT.load(Ordering::SeqCst)
+}
+
+/// Paused by any of those, by the user, or by the wish to keep reading to when the charger is in.
+fn is_paused() -> bool {
+    held_back() || matches!(switches(), (true, _) | (_, true))
 }
 
 #[derive(Clone)]
@@ -158,16 +166,8 @@ impl Indexer {
                 let temp = crate::platform::cpu_temp();
                 let hot = too_hot(HOT.load(Ordering::SeqCst), temp, load);
                 HOT.store(hot, Ordering::SeqCst);
-                let battery = default_db_path()
-                    .and_then(|db| findling_core::read_setting(&db, "pause_on_battery"))
-                    .map(|v| v.as_deref() == Some("true"))
-                    .unwrap_or(false)
-                    && crate::platform::on_battery();
-                let now = is_paused();
-                let user = default_db_path()
-                    .and_then(|db| findling_core::read_setting(&db, "paused"))
-                    .map(|v| v.as_deref() == Some("true"))
-                    .unwrap_or(false);
+                let (user, battery) = switches();
+                let now = user || battery || held_back();
                 {
                     let mut status = watch.status.lock().unwrap();
                     status.on_battery = battery;
@@ -295,7 +295,7 @@ impl Indexer {
                     index.set_setting("skipped", &format!("{},{}", report.skipped_code, report.skipped_projects))?;
                     index.set_setting("skipped_photos", &report.skipped_photos.to_string())?;
                     // Hashes for files read before they existed, a few at a time.
-                    while index.backfill_hashes(200)? > 0 && !worker.restart.load(Ordering::SeqCst) {}
+                    while index.backfill_hashes(200)? > 0 && !worker.restart.load(Ordering::SeqCst) && !worker.hold.load(Ordering::SeqCst) {}
                     // Meaning vectors for new words. Search works meanwhile and improves as this goes.
                     if let (Some(meaning), true, false) = (worker.meaning(), MEANING_ENABLED, index.setting("meaning")?.as_deref() == Some("off")) {
                         index.set_meaning(Some(meaning));

@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::category::Category;
 use crate::{filters, query, Index, Scope};
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Folder {
     pub path: String,
     pub name: String,
@@ -115,12 +115,9 @@ impl Index {
             return Ok(());
         }
         self.db.execute("INSERT OR IGNORE INTO excluded (path) VALUES (?1)", [path])?;
-        for (id, file) in self.all_files()? {
-            if Path::new(&file).starts_with(path) {
-                self.delete(id)?;
-            }
-        }
-        Ok(())
+        let mut gone = self.all_files()?;
+        gone.retain(|(_, file)| Path::new(file).starts_with(path));
+        self.delete(&gone.iter().map(|f| f.0).collect::<Vec<_>>())
     }
 
     /// The user's own folders with the most files, `most` at the most, with the number that `in:"name"` finds. Folders a
@@ -205,6 +202,6 @@ impl Index {
 
     /// Drops one file from the index, after it was moved to the trash.
     pub fn forget(&mut self, id: i64) -> Result<()> {
-        self.delete(id)
+        self.delete(&[id])
     }
 }

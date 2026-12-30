@@ -910,7 +910,7 @@ fn a_removed_picture_takes_its_vector_with_it_and_a_kept_one_does_not_lose_it() 
     index.store(&item(Some(1)), &extract::Extracted::default(), 0, Some("two")).unwrap();
     assert_eq!(vectors(&index), 0, "a changed picture is looked at again");
     index.db.execute("INSERT INTO image_vecs (id, vec) VALUES (1, x'01')", []).unwrap();
-    index.delete(1).unwrap();
+    index.delete(&[1]).unwrap();
     assert_eq!(vectors(&index), 0, "the next file may get the same number");
     index.db.execute("INSERT INTO image_vecs (id, vec) VALUES (1, x'01')", []).unwrap();
     let revision = |index: &Index| index.setting("picture_revision").unwrap().unwrap().parse::<i64>().unwrap();
@@ -1199,4 +1199,55 @@ fn a_program_that_hangs_is_stopped_with_its_file() {
     let output = extract::run(Command::new("sh").args(["-c", much]), "no sh").unwrap();
     assert_eq!((output.stdout.len(), output.stderr.len(), output.status.code()), (300000, 300000, Some(3)));
     assert!(extract::run(&mut Command::new("no-such-program-here"), "not installed").unwrap_err().to_string().contains("not installed"));
+}
+
+#[test]
+fn removing_many_files_at_once_counts_every_one() {
+    let (tmp, docs, mut index) = setup();
+    fs::create_dir(docs.join("big")).unwrap();
+    fs::write(docs.join("stay.txt"), "kettle").unwrap();
+    for i in 0..1100 {
+        fs::write(docs.join(format!("big/{i}.txt")), "kettle").unwrap();
+    }
+    refresh(&mut index);
+    let removed = |index: &Index| index.setting(TIDY_COUNT).unwrap().unwrap();
+    let other = Index::open(&tmp.path().join("db/index.db")).unwrap();
+    let version = other.data_version().unwrap();
+    assert_eq!(other.data_version().unwrap(), version, "nothing was saved in between");
+    index.set_excluded(&docs.join("big").to_string_lossy(), true).unwrap();
+    assert_ne!(other.data_version().unwrap(), version, "another connection sees that something changed");
+    assert_eq!((names(&index, "kettle"), removed(&index)), (vec!["stay.txt".to_owned()], "1100".to_owned()));
+
+    // Files that are gone from the disk, and a folder that is no longer indexed.
+    fs::write(docs.join("next.txt"), "kettle").unwrap();
+    refresh(&mut index);
+    let ids: Vec<i64> = index.search("kettle", 5).unwrap().iter().map(|h| h.id).collect();
+    let paths = index.paths(&[ids[1], 987654, ids[0]]).unwrap();
+    assert_eq!(paths, [index.file(ids[1]).unwrap().path, index.file(ids[0]).unwrap().path], "in the order asked for");
+    fs::remove_file(docs.join("next.txt")).unwrap();
+    assert_eq!(refresh(&mut index).removed, 1);
+    index.remove_root(&docs.canonicalize().unwrap().to_string_lossy()).unwrap();
+    assert_eq!((index.count().unwrap(), removed(&index)), (0, "1102".to_owned()));
+}
+
+#[test]
+fn blank_pictures_only_fold_together_by_their_words() {
+    let look = |rgb: [u8; 3], text: &str| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(120, 90, image::Rgb(rgb)).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        Look::new(out.get_ref(), &format!("name.png\n{text}")).unwrap()
+    };
+    let (black, yellow) = ([0, 0, 0], [255, 200, 20]);
+    assert!(!look(black, "").matches(&look(yellow, "")));
+    assert!(look(black, "page not found").matches(&look(black, "page not found")));
+    assert!(!look(black, "").nearly(&look(yellow, "")));
+}
+
+#[test]
+fn a_bare_search_finds_the_same_files_without_their_small_pictures() {
+    let (_tmp, _docs, index) = setup();
+    index.db.execute("INSERT INTO files (id, path, kind, mtime, size, failed, pages, thumb) VALUES (1, '/a.png', 'image', 1, 1, 0, '[]', x'01')", []).unwrap();
+    index.db.execute("INSERT INTO texts (rowid, body) VALUES (1, 'a.png' || char(10) || 'kettle')", []).unwrap();
+    let thumb = |bare| index.search_in("kettle", &Scope { bare, ..Scope::default() }, 5).unwrap()[0].thumb.clone();
+    assert_eq!((thumb(false), thumb(true)), (Some(vec![1]), None));
 }

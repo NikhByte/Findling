@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::{Index, Look};
@@ -45,9 +46,10 @@ impl Index {
             waiting = left;
         }
         let mut statement = self.db.prepare(
-            "SELECT files.id, files.path, files.size, files.mtime, files.hash, files.kind, files.thumb, texts.body
-             FROM files JOIN texts ON texts.rowid = files.id ORDER BY files.mtime, files.path",
+            "SELECT files.id, files.path, files.size, files.mtime, files.hash, files.kind FROM files ORDER BY files.mtime, files.path",
         )?;
+        // Asked for one picture at a time: the sort above would otherwise carry every text and small picture along.
+        let mut look = self.db.prepare("SELECT files.thumb, texts.body FROM files JOIN texts ON texts.rowid = files.id WHERE files.id = ?1 AND files.thumb IS NOT NULL")?;
         let mut rows = statement.query([])?;
         let mut exact: HashMap<String, Vec<Copy>> = HashMap::new();
         // One picture of each content, so exact copies are not listed a second time as look-alikes.
@@ -63,10 +65,9 @@ impl Index {
                 }
             }
             if row.get::<_, String>(5)? == "image" {
-                if let Some(thumb) = row.get::<_, Option<Vec<u8>>>(6)? {
-                    if let Some(look) = Look::new(&thumb, &row.get::<_, String>(7)?) {
-                        pictures.push((look, file));
-                    }
+                let parts = look.query_row([file.id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))).optional()?;
+                if let Some(look) = parts.and_then(|(thumb, body)| Look::new(&thumb, &body)) {
+                    pictures.push((look, file));
                 }
             }
         }
@@ -96,11 +97,9 @@ impl Index {
 
 impl Look {
     /// Stricter than the folding in search results: without words to compare, the pictures must be closer.
-    fn nearly(&self, other: &Self) -> bool {
+    pub(crate) fn nearly(&self, other: &Self) -> bool {
         let apart = (self.hash ^ other.hash).count_ones();
-        // A flat or nearly empty picture has a hash that matches any other one like it.
-        let plain = self.hash.count_ones() < 8 || self.hash.count_ones() > 56;
         // The cheap test first: nearly every pair fails it, and comparing words takes far longer.
-        !plain && apart <= 8 && self.matches(other) && (!self.words.is_empty() && !other.words.is_empty() || apart <= 3)
+        !self.plain() && !other.plain() && apart <= 8 && self.matches(other) && (!self.words.is_empty() && !other.words.is_empty() || apart <= 3)
     }
 }

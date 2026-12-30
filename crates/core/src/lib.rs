@@ -79,8 +79,8 @@ const TIDY_AFTER: i64 = 500;
 const TIDY_COUNT: &str = "tidy_removed";
 
 /// Notes that a text left the search index, which leaves waste behind until the next tidying.
-fn count_removed(db: &Connection) -> Result<()> {
-    db.prepare_cached("UPDATE settings SET value = CAST(value AS INTEGER) + 1 WHERE key = ?1")?.execute([TIDY_COUNT])?;
+fn count_removed(db: &Connection, texts: usize) -> Result<()> {
+    db.prepare_cached("UPDATE settings SET value = CAST(value AS INTEGER) + ?2 WHERE key = ?1")?.execute(params![TIDY_COUNT, texts as i64])?;
     Ok(())
 }
 
@@ -165,7 +165,16 @@ impl Look {
         Some(Self { hash, words })
     }
 
+    /// A flat or nearly empty picture has a hash that matches any other one like it.
+    fn plain(&self) -> bool {
+        !(8..=56).contains(&self.hash.count_ones())
+    }
+
     fn matches(&self, other: &Self) -> bool {
+        // Without words either, there is nothing to tell a black picture from a white one by.
+        if self.words.is_empty() && other.words.is_empty() && (self.plain() || other.plain()) {
+            return false;
+        }
         let shared = self.words.intersection(&other.words).count();
         let all = self.words.union(&other.words).count();
         (self.hash ^ other.hash).count_ones() <= 8 && (all == 0 || shared * 10 >= all * 8)
@@ -213,6 +222,8 @@ pub struct Scope<'a> {
     pub mode: Mode,
     /// Also list files that have only some of the words, after those with all.
     pub partial: bool,
+    /// Leave out the small pictures, for when only ids and paths are wanted. Goes without `group`, which needs them.
+    pub bare: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -314,11 +325,15 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(dirs::data_dir().context("no data directory on this system")?.join("findling"))
 }
 
-/// One setting, read without taking part in the writers' queue: a reader never waits for, or blocks, a scan that is saving files.
-pub fn read_setting(path: &Path, key: &str) -> Result<Option<String>> {
+/// Settings, read without taking part in the writers' queue: a reader never waits for, or blocks, a scan that is saving files.
+pub fn read_settings<const N: usize>(path: &Path, keys: [&str; N]) -> Result<[Option<String>; N]> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    Ok(db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    let mut found = [const { None }; N];
+    for (value, key) in found.iter_mut().zip(keys) {
+        *value = db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+    }
+    Ok(found)
 }
 
 /// `FINDLING_DB` points at a throwaway index for trials.
@@ -480,8 +495,8 @@ impl Index {
         let mut out = Vec::new();
         for (id, score) in found {
             let row = self.db.query_row(
-                "SELECT path, kind, mtime, thumb FROM files WHERE id = ?1",
-                [id],
+                "SELECT path, kind, mtime, CASE WHEN ?2 THEN NULL ELSE thumb END FROM files WHERE id = ?1",
+                params![id, scope.bare],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<Vec<u8>>>(3)?)),
             );
             let Ok((path, kind, modified, thumb)) = row else { continue };
@@ -587,13 +602,12 @@ impl Index {
     pub fn remove_root(&mut self, root: &str) -> Result<()> {
         self.db.execute("DELETE FROM roots WHERE path = ?1", [root])?;
         let remaining = self.roots()?;
-        for (id, path) in self.all_files()? {
-            let file = Path::new(&path);
-            if file.starts_with(root) && !remaining.iter().any(|r| file.starts_with(r)) {
-                self.delete(id)?;
-            }
-        }
-        Ok(())
+        let mut gone = self.all_files()?;
+        gone.retain(|(_, path)| {
+            let file = Path::new(path);
+            file.starts_with(root) && !remaining.iter().any(|r| file.starts_with(r))
+        });
+        self.delete(&gone.iter().map(|f| f.0).collect::<Vec<_>>())
     }
 
     pub fn roots(&self) -> Result<Vec<String>> {
@@ -858,6 +872,7 @@ impl Index {
 
         // Drop what is gone. A missing root (say, an unplugged drive) keeps its entries.
         let absent: Vec<&String> = roots.iter().filter(|r| !Path::new(r).exists()).collect();
+        let mut gone = Vec::new();
         for (path, (id, _, _)) in &known {
             let file = Path::new(path);
             let kept_for_later = absent.iter().any(|r| file.starts_with(r));
@@ -865,10 +880,11 @@ impl Index {
             // What the rules now leave out is forgotten too; the files stay on disk.
             let ruled_out = (!include_code && (extract::is_code(file) || in_project(file))) || in_skipped_dir(file);
             if !kept_for_later && (orphan || ruled_out || matches!(file.try_exists(), Ok(false))) {
-                self.delete(*id)?;
-                report.removed += 1;
+                gone.push(*id);
             }
         }
+        self.delete(&gone)?;
+        report.removed = gone.len();
 
         // Cheap files first so search is useful at once, then screenshots before photos, newest first.
         pending.sort_by_cached_key(|p| {
@@ -946,7 +962,7 @@ impl Index {
             }
             tx.execute("DELETE FROM texts WHERE rowid = ?1", [id])?;
             tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
-            count_removed(&tx)?;
+            count_removed(&tx, 1)?;
         }
         // An updated file keeps its id, so an open window still points at it.
         tx.execute(
@@ -994,14 +1010,19 @@ impl Index {
         Ok(self.db.query_row("SELECT count(*) FROM files WHERE hash IS NULL AND kind != 'text'", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
-    fn delete(&mut self, id: i64) -> Result<()> {
-        let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM texts WHERE rowid = ?1", [id])?;
-        tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
-        // A later file can get the same number, and must not inherit what this picture showed.
-        tx.execute("DELETE FROM image_vecs WHERE id = ?1", [id])?;
-        count_removed(&tx)?;
-        tx.commit()?;
+    /// Many at a time are saved together, which is far quicker, in portions so that others can save in between.
+    fn delete(&mut self, ids: &[i64]) -> Result<()> {
+        for ids in ids.chunks(500) {
+            let tx = self.db.transaction()?;
+            for id in ids {
+                tx.prepare_cached("DELETE FROM texts WHERE rowid = ?1")?.execute([id])?;
+                tx.prepare_cached("DELETE FROM files WHERE id = ?1")?.execute([id])?;
+                // A later file can get the same number, and must not inherit what this picture showed.
+                tx.prepare_cached("DELETE FROM image_vecs WHERE id = ?1")?.execute([id])?;
+            }
+            count_removed(&tx, ids.len())?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -1190,9 +1211,10 @@ impl Index {
             // The first line of the stored text is the file name.
             Sort::Name => "lower(substr(texts.body, 1, instr(texts.body, char(10)))), files.path",
         };
+        let thumb = if scope.bare { "NULL" } else { "files.thumb" };
         let score = if mixed { "ranks.weight" } else if ranked { "bm25(texts)" } else { "NULL" };
         let sql = format!(
-            "{ranks} SELECT files.id, files.path, files.kind, files.mtime, files.thumb, texts.body, {score}
+            "{ranks} SELECT files.id, files.path, files.kind, files.mtime, {thumb}, texts.body, {score}
              FROM texts JOIN files ON files.id = texts.rowid {join}
              WHERE {} ORDER BY {order}",
             clauses.join(" AND ")
@@ -1215,9 +1237,7 @@ impl Index {
             let mut matched = 0;
             for options in choices {
                 let typed = &options[0];
-                let found = if options.len() == 1 && !any {
-                    Some(typed.clone())
-                } else if lower.contains(typed.as_str()) {
+                let found = if options.len() == 1 && !any || lower.contains(typed.as_str()) {
                     Some(typed.clone())
                 } else {
                     options[1..].iter().find(|o| has_word(&lower, o)).inspect(|o| via.push((*o).clone())).cloned()
@@ -1279,6 +1299,21 @@ impl Index {
             }
         }
         Ok(hits)
+    }
+
+    /// Where these files are, in the same order. Those no longer indexed are left out.
+    pub fn paths(&self, ids: &[i64]) -> Result<Vec<PathBuf>> {
+        let mut statement = self.db.prepare("SELECT path FROM files WHERE id = ?1")?;
+        let mut found = Vec::new();
+        for id in ids {
+            found.extend(statement.query_row([id], |r| r.get::<_, String>(0)).optional()?.map(PathBuf::from));
+        }
+        Ok(found)
+    }
+
+    /// A number that differs once anything was saved to the index through another connection than this one.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
     pub fn file(&self, id: i64) -> Result<FileInfo> {
