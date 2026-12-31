@@ -258,7 +258,7 @@ fn period(value: &str, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
         "today" => return Some((today, today + day)),
         "yesterday" => return Some((today - day, today)),
         "week" => return Some((today - Duration::days(6), today + day)),
-        "month" => return Some((today - Duration::days(29), today + day)),
+        "month" => return month_period(today.year(), today.month()),
         _ => {}
     }
     const MONTHS: [&str; 12] = [
@@ -556,6 +556,17 @@ mod tests {
         }
         assert!(has_phrase("aaa b", "aa b"));
         assert!(has_phrase("éé\néé éé", "éé éé éé"));
+    }
+
+    #[test]
+    fn this_month_is_the_calendar_month() {
+        for (today, first, next) in [
+            (day(2026, 3, 1), day(2026, 3, 1), day(2026, 4, 1)),
+            (day(2024, 2, 29), day(2024, 2, 1), day(2024, 3, 1)),
+            (day(2026, 12, 31), day(2026, 12, 1), day(2027, 1, 1)),
+        ] {
+            assert_eq!(period("month", today), Some((first, next)), "{today}");
+        }
     }
 
     #[test]
