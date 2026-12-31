@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::ocr::Ocr;
@@ -23,6 +23,11 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const MAX_PDF_PAGES: usize = 100;
 /// A PDF page with less embedded text than this is treated as a scan.
 const SCAN_THRESHOLD: usize = 40;
+/// A page with more text than this, or with lines covering more of it than `SPARSE_COVER`, has been typed. Below
+/// both, it may be a scan with a typed header, footer or stamp, if a picture fills at least `PICTURE_COVER` of it.
+const SPARSE_CHARS: usize = 500;
+const SPARSE_COVER: f32 = 0.2;
+const PICTURE_COVER: f32 = 0.5;
 const THUMB_SIZE: u32 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +142,7 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
                 pages: vec![lines],
             })
         }
-        Kind::Pdf => extract_pdf(path, ocr),
+        Kind::Pdf => extract_pdf(path, ocr.map(|ocr| move |page| ocr.read(page))),
     }
 }
 
@@ -226,7 +231,8 @@ pub(crate) fn run(command: &mut Command, missing: &'static str) -> Result<Output
     Ok(Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
 }
 
-fn extract_pdf(path: &Path, ocr: Option<&Ocr>) -> Result<Extracted> {
+/// `read` is text recognition, when there is any.
+fn extract_pdf(path: &Path, read: Option<impl Fn(RgbImage) -> Result<Vec<TextLine>>>) -> Result<Extracted> {
     let output = run(
         Command::new("pdftotext").args(["-bbox-layout", "-enc", "UTF-8", "-l", &MAX_PDF_PAGES.to_string()]).arg(path).arg("-"),
         "pdftotext is not installed (package poppler-utils)",
@@ -234,24 +240,110 @@ fn extract_pdf(path: &Path, ocr: Option<&Ocr>) -> Result<Extracted> {
     if !output.status.success() {
         bail!("cannot read PDF: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
-    let mut pages = parse_bbox(&String::from_utf8_lossy(&output.stdout));
+    let (mut pages, sizes) = parse_bbox(&String::from_utf8_lossy(&output.stdout));
     let mut thumb = None;
+    // How much of each page its pictures fill. Asked once, and only if some page has a little text.
+    let mut pictures: Option<Vec<f32>> = None;
     for (i, lines) in pages.iter_mut().enumerate() {
         if crate::ocr::cancelled() {
             bail!("reading took too long");
         }
-        let scanned = lines.iter().map(|l| l.text.len()).sum::<usize>() < SCAN_THRESHOLD;
         if i == 0 {
             thumb = Some(thumbnail(&DynamicImage::ImageRgb8(render_page(path, 1, 40)?.to_rgb8()))?);
         }
-        if let (true, Some(ocr)) = (scanned, ocr) {
-            let read = ocr.read(render_page(path, i + 1, 150)?.to_rgb8())?;
-            if !read.is_empty() {
-                *lines = read;
-            }
+        let Some(read) = &read else { continue };
+        let scanned = lines.iter().map(|l| l.text.len()).sum::<usize>() < SCAN_THRESHOLD;
+        if !scanned && !(little_text(lines) && pictures.get_or_insert_with(|| picture_cover(path, &sizes))[i] >= PICTURE_COVER) {
+            continue;
+        }
+        let found = read(render_page(path, i + 1, 150)?.to_rgb8())?;
+        if !scanned {
+            add_read(lines, found);
+        } else if !found.is_empty() {
+            *lines = found;
         }
     }
     Ok(Extracted { body: join(&pages), pages, thumb })
+}
+
+/// Little enough text that the page may still be mostly a picture of text.
+fn little_text(lines: &[TextLine]) -> bool {
+    let chars: usize = lines.iter().map(|l| l.text.len()).sum();
+    let cover: f32 = lines.iter().map(|l| (l.x1 - l.x0).max(0.0) * (l.y1 - l.y0).max(0.0)).sum();
+    chars < SPARSE_CHARS && cover < SPARSE_COVER
+}
+
+/// The part of each page filled by pictures, given the page sizes in points. All zero if it cannot be told,
+/// which leaves such pages as they are.
+fn picture_cover(path: &Path, sizes: &[(f32, f32)]) -> Vec<f32> {
+    let listed = run(
+        Command::new("pdfimages").args(["-list", "-l", &MAX_PDF_PAGES.to_string()]).arg(path),
+        "pdfimages is not installed (package poppler-utils)",
+    );
+    match listed {
+        Ok(output) if output.status.success() => parse_images(&String::from_utf8_lossy(&output.stdout), sizes),
+        _ => vec![0.0; sizes.len()],
+    }
+}
+
+/// Reads the table written by `pdfimages -list`: page, number, type, width, height, ... x-ppi, y-ppi, size, ratio.
+fn parse_images(list: &str, sizes: &[(f32, f32)]) -> Vec<f32> {
+    // (page, is a stencil, part of the page, pixel size and bytes, which tell copies of one picture apart)
+    let found: Vec<(usize, bool, f32, [&str; 3])> = list
+        .lines()
+        .filter_map(|line| {
+            let c: Vec<&str> = line.split_whitespace().collect();
+            let n = c.len();
+            // Soft and hard masks only shape another picture.
+            if n < 14 || !matches!(c[2], "image" | "stencil") {
+                return None;
+            }
+            let page = c[0].parse::<usize>().ok()?.checked_sub(1)?;
+            let number = |s: &str| s.parse::<f32>().ok().filter(|v| *v > 0.0);
+            let (width, height) = (number(c[3])? * 72.0 / number(c[n - 4])?, number(c[4])? * 72.0 / number(c[n - 3])?);
+            let (page_width, page_height) = *sizes.get(page)?;
+            Some((page, c[2] == "stencil", width * height / (page_width * page_height), [c[3], c[4], c[n - 2]]))
+        })
+        .collect();
+    // The same page-sized picture on several pages is a background or letterhead, not a scan of each of them.
+    let repeated = |one: &(usize, bool, f32, [&str; 3])| {
+        one.2 >= PICTURE_COVER && found.iter().any(|other| other.0 != one.0 && other.3 == one.3)
+    };
+    // A scan may be cut into strips, so they are added up. Black and white scans are sometimes drawn as
+    // stencils, which also lie over ordinary pictures, so the two are not added to each other.
+    let mut cover = vec![[0.0f32; 2]; sizes.len()];
+    for one in found.iter().filter(|one| !repeated(one)) {
+        cover[one.0][usize::from(one.1)] += one.2;
+    }
+    cover.into_iter().map(|[pictures, stencils]| pictures.max(stencils)).collect()
+}
+
+/// Adds the recognised lines to the typed ones, leaving out those that only read the typed text again.
+fn add_read(lines: &mut Vec<TextLine>, found: Vec<TextLine>) {
+    let typed = std::mem::take(lines);
+    let mut new: Vec<TextLine> = found.into_iter().filter(|f| !typed.iter().any(|t| repeats(f, t))).collect();
+    // The recognised lines keep their order; each typed one goes in above the first line below it.
+    for line in typed {
+        let at = new.iter().position(|n| n.y0 > line.y0).unwrap_or(new.len());
+        new.insert(at, line);
+    }
+    *lines = new;
+}
+
+/// Whether a recognised line lies on a typed one and says the same, allowing for a few misread letters.
+fn repeats(read: &TextLine, typed: &TextLine) -> bool {
+    let width = read.x1.min(typed.x1) - read.x0.max(typed.x0);
+    let height = read.y1.min(typed.y1) - read.y0.max(typed.y0);
+    if width <= 0.0 || height < (read.y1 - read.y0).min(typed.y1 - typed.y0) * 0.5 {
+        return false;
+    }
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<Vec<_>>();
+    let (read, typed) = (letters(&read.text), letters(&typed.text));
+    if read.len() < 2 {
+        return read.iter().all(|c| typed.contains(c));
+    }
+    let same = read.windows(2).filter(|pair| typed.windows(2).any(|other| other == *pair)).count();
+    same * 10 >= (read.len() - 1) * 6
 }
 
 /// Draws one PDF page (counted from 1) to an image.
@@ -274,9 +366,11 @@ pub fn render_page(path: &Path, page: usize, dpi: u32) -> Result<DynamicImage> {
     open_image(&prefix.with_extension("png"))
 }
 
-/// Reads the XHTML written by `pdftotext -bbox-layout`, one tag per source line.
-fn parse_bbox(xml: &str) -> Vec<Vec<TextLine>> {
+/// Reads the XHTML written by `pdftotext -bbox-layout`, one tag per source line. Gives each page's lines, placed as
+/// fractions of the page, and its size in points.
+fn parse_bbox(xml: &str) -> (Vec<Vec<TextLine>>, Vec<(f32, f32)>) {
     let mut pages: Vec<Vec<TextLine>> = Vec::new();
+    let mut sizes = Vec::new();
     let (mut width, mut height) = (1.0, 1.0);
     let mut current: Option<TextLine> = None;
     for raw in xml.lines().map(str::trim) {
@@ -284,6 +378,7 @@ fn parse_bbox(xml: &str) -> Vec<Vec<TextLine>> {
             width = attribute(raw, "width").unwrap_or(1.0).max(1.0);
             height = attribute(raw, "height").unwrap_or(1.0).max(1.0);
             pages.push(Vec::new());
+            sizes.push((width, height));
         } else if raw.starts_with("<line ") {
             let at = |name, size| attribute(raw, name).map_or(0.0, |v| v / size);
             current = Some(TextLine {
@@ -307,7 +402,7 @@ fn parse_bbox(xml: &str) -> Vec<Vec<TextLine>> {
             }
         }
     }
-    pages
+    (pages, sizes)
 }
 
 fn attribute(tag: &str, name: &str) -> Option<f32> {
@@ -322,4 +417,138 @@ fn unescape(s: &str) -> String {
         .replace("&apos;", "'")
         .replace("&#39;", "'")
         .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A PDF of A4-like pages. Each has lines of typed text at the given heights, and may show a grey picture,
+    /// `strips` rows of it, filling `fill` of the page height. `shared` pictures are one object used by all pages.
+    fn pdf(pages: &[&[(&str, u32)]], fill: f32, strips: u32, shared: bool) -> Vec<u8> {
+        let mut objects: Vec<Vec<u8>> = vec![Vec::new(), Vec::new(), b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()];
+        let stream = |head: String, data: &[u8]| {
+            let mut object = format!("<< {head} /Length {} >>\nstream\n", data.len()).into_bytes();
+            object.extend_from_slice(data);
+            object.extend_from_slice(b"\nendstream");
+            object
+        };
+        let mut kids = String::new();
+        let mut first_picture = None;
+        for (number, lines) in pages.iter().enumerate() {
+            let mut content = String::new();
+            let mut names = String::new();
+            for strip in 0..if fill > 0.0 { strips } else { 0 } {
+                let id = match (shared, first_picture) {
+                    (true, Some(first)) => first + strip as usize,
+                    _ => {
+                        let (w, h) = (612, (792.0 * fill / strips as f32) as u32);
+                        // Different on each page, unless shared.
+                        let grey = vec![200 + (number as u8 * 7 + strip as u8) % 50; (w * h) as usize];
+                        objects.push(stream(
+                            format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8"),
+                            &grey,
+                        ));
+                        objects.len()
+                    }
+                };
+                if strip == 0 {
+                    first_picture.get_or_insert(id);
+                }
+                let h = 792.0 * fill / strips as f32;
+                content.push_str(&format!("q 612 0 0 {h} 0 {} cm /I{strip} Do Q\n", h * strip as f32));
+                names.push_str(&format!("/I{strip} {id} 0 R "));
+            }
+            for (text, y) in *lines {
+                content.push_str(&format!("BT /F1 12 Tf 72 {y} Td ({text}) Tj ET\n"));
+            }
+            objects.push(stream(String::new(), content.as_bytes()));
+            let content = objects.len();
+            objects.push(
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content} 0 R /Resources << /Font << /F1 3 0 R >> /XObject << {names}>> >> >>")
+                    .into_bytes(),
+            );
+            kids.push_str(&format!("{} 0 R ", objects.len()));
+        }
+        objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
+        objects[1] = format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()).into_bytes();
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n", i + 1).bytes());
+            pdf.extend_from_slice(object);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for offset in offsets {
+            pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+        }
+        pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1).bytes());
+        pdf
+    }
+
+    /// Reads a made PDF with a stand-in for text recognition that "sees" the given lines on every page.
+    /// Returns the text and how many pages were recognised.
+    fn read(pdf: &[u8], seen: &[TextLine]) -> (Extracted, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        std::fs::write(&path, pdf).unwrap();
+        let times = Cell::new(0);
+        let found = extract_pdf(
+            &path,
+            Some(|_| {
+                times.set(times.get() + 1);
+                Ok(seen.to_vec())
+            }),
+        )
+        .unwrap();
+        (found, times.get())
+    }
+
+    fn line(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> TextLine {
+        TextLine { text: text.to_owned(), x0, y0, x1, y1 }
+    }
+
+    const HEADER: &[(&str, u32)] = &[("Signed digitally Envelope ID 4F2A-9981-BC07", 760)];
+
+    #[test]
+    fn a_scan_with_a_typed_header_is_read_and_the_header_is_not_doubled() {
+        // The header as recognition sees it, with two misread letters, and the scanned words under it.
+        let seen = [
+            line("Signed digita11y Envelope ID 4F2A-9981-BC07", 0.118, 0.028, 0.55, 0.044),
+            line("Total amount due 1,240.00", 0.1, 0.4, 0.6, 0.42),
+        ];
+        for strips in [1, 8] {
+            let (found, times) = read(&pdf(&[HEADER], 1.0, strips, false), &seen);
+            assert_eq!(times, 1, "{strips} strips");
+            assert_eq!(found.body, "Signed digitally Envelope ID 4F2A-9981-BC07\nTotal amount due 1,240.00", "{strips} strips");
+        }
+    }
+
+    #[test]
+    fn typed_pages_are_not_recognised() {
+        let title: &[(&str, u32)] = &[("Annual report of the gardening club, 2025", 500)];
+        // No picture, a small one, and the same background behind every slide.
+        assert_eq!(read(&pdf(&[title], 0.0, 1, false), &[]).1, 0);
+        assert_eq!(read(&pdf(&[title], 0.3, 1, false), &[]).1, 0);
+        assert_eq!(read(&pdf(&[title, title, title], 1.0, 1, true), &[]).1, 0);
+        // A full page of text over a picture.
+        let long: Vec<(&str, u32)> = (0..12).map(|i| ("a fairly long line of ordinary typed text on this page", 100 + i * 40)).collect();
+        assert_eq!(read(&pdf(&[&long], 1.0, 1, false), &[]).1, 0);
+    }
+
+    #[test]
+    fn masks_do_not_count_and_the_same_words_elsewhere_are_kept() {
+        let list = "page num type width height color comp bpc enc interp object ID x-ppi y-ppi size ratio\n\
+             1 0 image 300 300 rgb 3 8 image no 7 0 72 72 10K 5%\n\
+             1 1 smask 612 792 gray 1 8 image no 8 0 72 72 1K 1%\n\
+             2 2 stencil 2550 3300 - 1 1 ccitt no [inline] 300 300 20K 2%\n";
+        let cover = parse_images(list, &[(612.0, 792.0), (612.0, 792.0)]);
+        assert!(cover[0] < 0.2 && cover[1] > 0.99, "{cover:?}");
+        assert!(!repeats(&line("Total due", 0.1, 0.5, 0.3, 0.52), &line("Total due", 0.1, 0.1, 0.3, 0.12)));
+        assert!(!repeats(&line("Account statement", 0.1, 0.1, 0.5, 0.12), &line("CONFIDENTIAL", 0.1, 0.1, 0.5, 0.12)));
+    }
 }
