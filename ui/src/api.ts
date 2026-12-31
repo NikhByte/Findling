@@ -71,6 +71,11 @@ export interface Overview {
   skipped_code: number;
   skipped_projects: number;
   skipped_photos: number;
+  /** Software project folders that were left out, at most 50, and those included by hand. */
+  skipped_project_paths?: string[];
+  included_projects?: string[];
+  /** Files too large to read, which are found by name only. */
+  too_large?: number;
 }
 
 export const fileName = (path: string) => path.split('/').pop() ?? path;

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useState, type ReactNode } from 'react';
 import { CopyButton } from './CopyButton';
-import { bytes, slowNote, tilde, type Overview } from './api';
+import { bytes, fileName, slowNote, tilde, type Overview } from './api';
 
 interface Props {
   overview: Overview;
@@ -12,6 +12,7 @@ interface Props {
   onAdd: (folders: boolean) => void;
   onRemoveRoot: (path: string) => void;
   onRestore: (path: string) => void;
+  onIncludeProject: (path: string, include: boolean) => void;
   onRescan: (reread: boolean, clear: boolean) => void;
   onOpenData: () => void;
 }
@@ -33,6 +34,22 @@ const Toggle = ({ label, hint, on, onChange }: { label: string; hint: string; on
   </label>
 );
 
+/** Project folders, each with the button that changes whether it is read. */
+const Projects = ({ title, paths, button, label, onClick }: { title: string; paths: string[]; button: string; label: (name: string) => string; onClick: (path: string) => void }) =>
+  paths.length === 0 ? null : (
+    <>
+      <h3 className="font-semibold pt-1">{title}</h3>
+      <ul className="max-h-40 overflow-auto space-y-2 p-0.5">
+        {paths.map((path) => (
+          <li key={path} className="flex items-center gap-3">
+            <span className="flex-1 truncate selectable" title={path}>{tilde(path)}</span>
+            <button className="button" aria-label={label(fileName(path))} onClick={() => onClick(path)}>{button}</button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+
 const KEYS = [
   ['Type', 'Search'],
   ['Tab', 'Complete the word being typed'],
@@ -53,7 +70,7 @@ const KEYS = [
   ['Esc', 'Step back, clear, then close'],
 ];
 
-export function Settings({ overview, version, onClose, onSetting, onAutostart, onAdd, onRemoveRoot, onRestore, onRescan, onOpenData }: Props) {
+export function Settings({ overview, version, onClose, onSetting, onAutostart, onAdd, onRemoveRoot, onRestore, onIncludeProject, onRescan, onOpenData }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [unreadable, setUnreadable] = useState<{ failed: string[]; slow: string[] } | null>(null);
   const [shrink, setShrink] = useState<{ state: 'idle' | 'working' | 'done' | 'failed'; text?: string }>({ state: 'idle' });
@@ -65,6 +82,9 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
   };
   const { settings, roots, excluded } = overview;
   const theme = settings.theme ?? 'system';
+  const { status } = overview;
+  const looks = status.pictures_ready && settings.pictures !== 'off';
+  const tooLarge = overview.too_large ?? 0;
 
   return (
     <div className="flex-1 overflow-auto p-6 text-xs">
@@ -113,6 +133,12 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
               {overview.skipped_projects > 0 && `, ${overview.skipped_projects} project ${overview.skipped_projects === 1 ? 'folder' : 'folders'}`}. Your files are untouched.
             </p>
           )}
+          {settings.include_code !== 'true' && (
+            <>
+              <Projects title="Project folders left out" paths={overview.skipped_project_paths ?? []} button="Include" label={(name) => `Include ${name}`} onClick={(path) => onIncludeProject(path, true)} />
+              <Projects title="Project folders included" paths={overview.included_projects ?? []} button="Leave out again" label={(name) => `Leave out ${name} again`} onClick={(path) => onIncludeProject(path, false)} />
+            </>
+          )}
         </Section>
 
         <Section title="Text in pictures">
@@ -121,11 +147,14 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
               <button key={id} className={`button ${(settings.photos ?? 'screenshots') === id ? 'on' : ''}`} aria-pressed={(settings.photos ?? 'screenshots') === id} onClick={() => onSetting('photos', id)}>{label}</button>
             ))}
           </div>
+          <p>Photos are always found by name{looks && ' and by what they show'}. This choice is only about reading the words in them.</p>
           <p className="text-(--dim)">
             Reading the words in a picture takes a few seconds each, so a phone folder with tens of thousands of photos takes hours.
             Screenshots only reads pictures named like a screenshot, and PNG, WebP, BMP and TIFF files. Camera photos (JPEG) wait until you choose All pictures.
-            {settings.photos !== 'all' && overview.skipped_photos > 0 && ` ${overview.skipped_photos.toLocaleString()} ${overview.skipped_photos === 1 ? 'photo is' : 'photos are'} not being read. They stay on disk; nothing is deleted.`}
           </p>
+          {settings.photos !== 'all' && overview.skipped_photos > 0 && (
+            <p className="text-(--dim)">{overview.skipped_photos.toLocaleString()} {overview.skipped_photos === 1 ? 'photo' : 'photos'}: words not read.</p>
+          )}
         </Section>
 
         {/* Search by meaning is parked for a later version (see MEANING_ENABLED in the indexer). */}
@@ -137,10 +166,14 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
             on={settings.pictures !== 'off'}
             onChange={(on) => onSetting('pictures', on ? 'on' : 'off')}
           />
-          {!overview.status.pictures_ready ? (
-            <p className="text-(--dim)">The picture model is not installed, so pictures are found by their text only. See the README for how to add it.</p>
-          ) : settings.pictures === 'off' ? null : overview.status.pictures_waiting > 0 ? (
-            <p className="text-(--dim)">Looking at your pictures: {overview.status.pictures_waiting.toLocaleString()} to go. Search works meanwhile.</p>
+          {!status.pictures_ready ? (
+            <p className="text-(--dim)">The picture model is not installed, so pictures are found by their name and text only. See the README for how to add it.</p>
+          ) : settings.pictures === 'off' ? null : status.paused ? (
+            <p className="text-(--dim)">Reading is paused, so some pictures may still be waiting to be looked at.</p>
+          ) : status.pictures_waiting > 0 ? (
+            <p className="text-(--dim)">Looking at your pictures: {status.pictures_waiting.toLocaleString()} to go. Search works meanwhile.</p>
+          ) : status.indexing ? (
+            <p className="text-(--dim)">New pictures are looked at after the other files have been read.</p>
           ) : (
             <p className="text-(--dim)">Ready: all pictures have been looked at.</p>
           )}
@@ -197,6 +230,9 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
             {overview.counts.failed > 0 && ` · ${overview.counts.failed} could not be read`}
             {slowNote(overview.counts.slow)}
           </p>
+          {tooLarge > 0 && (
+            <p>{tooLarge === 1 ? '1 file is too large to read and is' : `${tooLarge.toLocaleString()} files are too large to read and are`} found by name only.</p>
+          )}
           <div className="flex flex-wrap gap-2">
             <button className="button" onClick={() => onRescan(false, false)}>Look for changes now</button>
             <button className="button" onClick={() => onRescan(true, false)}>Read everything again</button>
