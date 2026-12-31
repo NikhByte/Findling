@@ -1113,12 +1113,13 @@ impl Index {
         Ok(())
     }
 
-    /// Text already read from another file with the same content.
+    /// Text already read from another file with the same content. A file waiting to be read again (`mtime` -1) does
+    /// not count, or "read everything again" would only copy the old text from one twin to the other.
     fn reusable(&self, hash: &str, path: &str) -> Option<extract::Extracted> {
         self.db
             .query_row(
                 "SELECT files.pages, files.thumb, texts.body FROM files JOIN texts ON texts.rowid = files.id
-                 WHERE files.hash = ?1 AND files.failed = 0 AND files.partial = 0 AND files.path != ?2 LIMIT 1",
+                 WHERE files.hash = ?1 AND files.failed = 0 AND files.partial = 0 AND files.mtime != -1 AND files.path != ?2 LIMIT 1",
                 params![hash, path],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, String>(2)?)),
             )

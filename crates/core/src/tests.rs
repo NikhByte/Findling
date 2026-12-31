@@ -1133,6 +1133,24 @@ fn finds_exact_copies_and_says_when_they_share_a_folder() {
 }
 
 #[test]
+fn reading_everything_again_reads_identical_copies_again() {
+    let (_tmp, docs, mut index) = setup();
+    for name in ["a.pdf", "b.pdf"] {
+        fs::write(docs.join(name), tiny_pdf("quetzal")).unwrap();
+    }
+    refresh(&mut index);
+    assert_eq!(names(&index, "quetzal"), ["a.pdf", "b.pdf"]);
+    // As if an older version had read both of them badly.
+    index.db.execute("UPDATE texts SET body = 'x.pdf' || char(10) || 'garbled'", []).unwrap();
+    let hash: String = index.db.query_row("SELECT hash FROM files LIMIT 1", [], |r| r.get(0)).unwrap();
+    index.reread_all().unwrap();
+    assert!(index.reusable(&hash, "/elsewhere.pdf").is_none(), "a copy waiting to be read lends nothing");
+    assert_eq!(refresh(&mut index).updated, 2);
+    assert_eq!(names(&index, "quetzal"), ["a.pdf", "b.pdf"]);
+    assert!(names(&index, "garbled").is_empty());
+}
+
+#[test]
 fn categories_hold_only_what_they_name() {
     let (_tmp, _docs, index) = setup();
     let add = |path: &str, kind: &str, text: &str| {
