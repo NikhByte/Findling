@@ -185,6 +185,8 @@ fn matches(
             let pictures = index.pictures(&query, &scope).unwrap_or_default();
             if matches!(sort, Sort::Best) {
                 hits = findling_core::fuse(vec![hits, pictures]);
+                // No more than asked for, so that loading more only adds to the end.
+                hits.truncate(limit);
             } else {
                 let seen: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
                 hits.extend(pictures.into_iter().filter(|h| !seen.contains(&h.id)));

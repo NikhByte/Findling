@@ -1366,3 +1366,153 @@ fn a_bare_search_finds_the_same_files_without_their_small_pictures() {
     let thumb = |bare| index.search_in("kettle", &Scope { bare, ..Scope::default() }, 5).unwrap()[0].thumb.clone();
     assert_eq!((thumb(false), thumb(true)), (Some(vec![1]), None));
 }
+
+/// File names of a search's results, in the order given.
+fn ordered(index: &Index, query: &str, scope: &Scope, limit: usize) -> Vec<String> {
+    index.search_in(query, scope, limit).unwrap().iter().map(|h| h.path.rsplit('/').next().unwrap().to_owned()).collect()
+}
+
+fn falls(hits: &[Hit]) -> bool {
+    hits.windows(2).all(|w| w[0].score >= w[1].score)
+}
+
+/// Puts a file straight into the index, changed `days` ago.
+fn put(index: &Index, name: &str, text: &str, days: i64) {
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    index
+        .db
+        .execute(
+            "INSERT INTO files (path, kind, mtime, size, failed, pages) VALUES (?1, 'text', ?2, 1, 0, '[]')",
+            params![format!("/made-up/{name}"), (now - days * 86_400) * 1_000_000_000],
+        )
+        .unwrap();
+    index.db.execute("INSERT INTO texts (rowid, body) VALUES (?1, ?2)", params![index.db.last_insert_rowid(), format!("{name}\n{text}")]).unwrap();
+}
+
+#[test]
+fn a_file_named_after_the_words_comes_before_one_that_only_mentions_them() {
+    let (_tmp, _docs, index) = setup();
+    let boilerplate = "Bring your passport. The passport office checks every passport.\n".repeat(2);
+    put(&index, "rules.pdf", &format!("{}{boilerplate}", "Terms and conditions of travel.\n".repeat(2000)), 1);
+    put(&index, "leaflet.txt", &boilerplate, 1);
+    put(&index, "passport.jpg", "", 900);
+    put(&index, "IMG_passport2.jpg", "", 900);
+    let found = ordered(&index, "passport", &Scope::default(), 10);
+    assert_eq!(found[..2], ["passport.jpg", "IMG_passport2.jpg"], "{found:?}");
+}
+
+#[test]
+fn whole_words_come_before_pieces_of_words() {
+    let (_tmp, _docs, index) = setup();
+    put(&index, "report.txt", &"The department reports every quarter to the department.\n".repeat(20), 1);
+    put(&index, "painter.txt", "An artist lives here.", 1);
+    put(&index, "note.txt", "We went to see the art, and then had lunch with everyone else who came along.", 300);
+    let found = ordered(&index, "art", &Scope::default(), 10);
+    assert_eq!(found, ["note.txt", "painter.txt", "report.txt"]);
+    let hits = index.search("art", 10).unwrap();
+    let score: Vec<u8> = hits.iter().map(|h| h.score.unwrap()).collect();
+    assert!(score[0] == 100 && score[1] < 70 && score[2] < 40 && falls(&hits), "{score:?}");
+    // With no whole word anywhere, the best piece of a word is still the best result.
+    assert_eq!(index.search("depart", 10).unwrap()[0].score, Some(100));
+}
+
+#[test]
+fn words_have_edges_in_names_and_in_writing_without_spaces() {
+    assert_eq!([grade("my_art-2.txt", "art"), grade("the arts.", "art"), grade("artful", "art"), grade("part", "art")], [3, 3, 2, 1]);
+    assert_eq!([grade("résumé, updated", "résumé"), grade("présumé", "résumé"), grade("东京地图", "地图"), grade("use c++.", "c++")], [3, 1, 3, 3]);
+}
+
+#[test]
+fn this_months_bill_comes_before_older_ones_and_good_matches_stay_strong() {
+    let (_tmp, _docs, index) = setup();
+    for month in (0..24).rev() {
+        // Older bills have a little less text, which bm25 alone would prefer.
+        put(&index, &format!("scan-{month}.txt"), &format!("Electricity bill. Amount due.{}", " reading".repeat(30 - month)), month as i64 * 30);
+    }
+    let hits = index.search("electricity bill", 50).unwrap();
+    let found: Vec<&str> = hits.iter().map(|h| h.path.rsplit('/').next().unwrap()).collect();
+    assert_eq!(found[..3], ["scan-0.txt", "scan-1.txt", "scan-2.txt"]);
+    assert!(hits.iter().all(|h| h.score.unwrap() >= 70) && falls(&hits));
+
+    // A new file with the words only inside others does not pass an old one that really has them.
+    put(&index, "new.txt", "electricitybills billing", 0);
+    assert_eq!(ordered(&index, "electricity bill", &Scope::default(), 50)[24], "new.txt");
+}
+
+#[test]
+fn loading_more_only_adds_to_the_end() {
+    let (_tmp, _docs, index) = setup();
+    index.db.execute_batch("BEGIN").unwrap();
+    for i in 0..1500i64 {
+        let text = match i % 5 {
+            0 => "invoice for a kettle",
+            1 => "invoices and more invoices",
+            2 => "proforma-less preinvoiced goods",
+            3 => "a kettle on its own",
+            _ => "a receipt, nothing else",
+        };
+        let name = if i % 301 == 0 { format!("invoice-{i}.txt") } else { format!("{i}.txt") };
+        put(&index, &name, &format!("{text}{}", " filler".repeat((i % 7) as usize)), i % 400);
+    }
+    // Old, long and far down by bm25, but it has the word on its own.
+    put(&index, "buried.txt", &format!("zzinvoicezz {} the invoice.", "word ".repeat(3000)), 2000);
+    index.db.execute_batch("COMMIT").unwrap();
+
+    let plain = Scope::default();
+    let scopes = [
+        ("invoice", &plain),
+        ("invoice kettle", &Scope { partial: true, ..Scope::default() }),
+        ("invoice OR kettle", &plain),
+        ("invoice kettle", &Scope { partial: true, sort: Sort::Newest, ..Scope::default() }),
+        ("invoice", &Scope { group: true, ..Scope::default() }),
+    ];
+    for (query, scope) in scopes {
+        let all = ordered(&index, query, scope, usize::MAX);
+        for limit in [3, 120, 240, 1200] {
+            assert_eq!(ordered(&index, query, scope, limit), all[..limit.min(all.len())], "{query} {limit}");
+        }
+        let hits = index.search_in(query, scope, usize::MAX).unwrap();
+        assert_eq!(hits.iter().map(|h| h.id).collect::<HashSet<_>>().len(), hits.len());
+        assert!(scope.sort != Sort::Best || falls(&hits), "{query}");
+    }
+    assert!(ordered(&index, "invoice", &plain, 1000).contains(&"buried.txt".to_owned()));
+    // Related words, when there is little else.
+    put(&index, "only.txt", "one warranty", 3);
+    put(&index, "other.txt", "a guarantee", 3);
+    let hits = index.search("warranty", 120).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits[1].via.is_some() && falls(&hits));
+}
+
+#[test]
+fn merged_percentages_never_rise_and_pictures_do_not_push_text_down() {
+    let hit = |id: i64, score: u8| Hit {
+        id,
+        path: String::new(),
+        kind: "image".to_owned(),
+        modified: 0,
+        snippet: String::new(),
+        terms: Vec::new(),
+        via: None,
+        sense: false,
+        similar: 0,
+        score: Some(score),
+        counts: Vec::new(),
+        matched: 1,
+        total: 1,
+        look: None,
+        thumb: None,
+    };
+    let shown = |hits: &[Hit]| hits.iter().map(|h| (h.id, h.score.unwrap())).collect::<Vec<_>>();
+    let text = vec![hit(1, 100), hit(2, 90), hit(3, 75), hit(4, 40)];
+    let pictures = vec![hit(10, 55), hit(11, 52), hit(4, 80)];
+    assert_eq!(shown(&fuse(vec![text, pictures])), [(4, 80), (1, 80), (2, 80), (3, 75), (10, 55), (11, 52)]);
+    let merged = fuse(vec![vec![hit(1, 100), hit(2, 90)], vec![hit(10, 55), hit(11, 99)]]);
+    assert_eq!(shown(&merged), [(1, 100), (2, 90), (11, 90), (10, 55)]);
+    // Pictures alone keep the model's own scores.
+    assert_eq!(shown(&fuse(vec![Vec::new(), vec![hit(10, 62), hit(11, 51)]])), [(10, 62), (11, 51)]);
+    // A picture far down the text list sits in the same place however much of that list was loaded.
+    let pictures = || vec![hit(500, 90)];
+    let order = |texts: i64| fuse(vec![(0..texts).map(|i| hit(i, 80)).collect(), pictures()]).iter().map(|h| h.id).take(150).collect::<Vec<_>>();
+    assert_eq!(order(150), order(600));
+}

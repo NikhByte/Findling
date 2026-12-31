@@ -56,6 +56,79 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// Best match reads up to this many files before putting them in order. It does not depend on how many are
+/// asked for, so loading more never reshuffles what is already shown.
+const POOL: usize = 1000;
+/// Files named after the words, and files with them as whole words, are read too, however far down they are.
+const POOL_EXTRA: usize = 500;
+/// No more files join the ones read once their texts add up to this, so a few huge ones cannot slow a search.
+const POOL_BYTES: usize = 48 << 20;
+/// How much a word counts: on its own, as the start of a longer word, and inside one.
+const BODY_GRADES: [f64; 4] = [0.0, 0.2, 0.6, 1.0];
+const NAME_GRADES: [f64; 4] = [0.0, 0.35, 0.7, 1.0];
+const BODY_WEIGHT: f64 = 0.55;
+/// Extra for saying a word often in a short text (bm25), and for having it in the file name.
+const TEXT_WEIGHT: f64 = 0.2;
+const NAME_WEIGHT: f64 = 0.75;
+/// A file changed today counts this much more; the extra halves every `HALF_LIFE_DAYS`.
+const RECENT_BOOST: f64 = 0.2;
+const HALF_LIFE_DAYS: f64 = 120.0;
+/// From this percentage a result counts as strong.
+const STRONG: u8 = 70;
+
+/// Chinese, Japanese, Thai and the like put no spaces between words, so any letter may start or end one.
+fn spaceless(c: char) -> bool {
+    matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}' | '\u{3040}'..='\u{30FF}'
+        | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// How well `word` sits in `text`: 3 as a whole word (a plural `s` aside), 2 as the start of one, 1 inside one.
+fn grade(text: &str, word: &str) -> usize {
+    let (Some(first), Some(last)) = (word.chars().next(), word.chars().next_back()) else { return 0 };
+    let edge = |ours: char, next: Option<char>| {
+        next.is_none_or(|c| !ours.is_alphanumeric() || !c.is_alphanumeric() || spaceless(ours) || spaceless(c))
+    };
+    let mut best = 0;
+    for (at, found) in text.match_indices(word) {
+        let after = &text[at + found.len()..];
+        let ends = edge(last, after.chars().next()) || after.strip_prefix('s').is_some_and(|rest| edge('s', rest.chars().next()));
+        best = best.max(match (edge(first, text[..at].chars().next_back()), ends) {
+            (true, true) => return 3,
+            (true, false) => 2,
+            _ => 1,
+        });
+    }
+    best
+}
+
+/// A file's share of the best one. A file that has the words as words stays strong however good the best is,
+/// and one with them only inside other words does not look strong next to it.
+fn percent(quality: f64, best: f64) -> f64 {
+    let share = quality / best * 100.0;
+    if best < BODY_WEIGHT {
+        share
+    } else if quality >= BODY_WEIGHT {
+        share.max(f64::from(STRONG) + 2.0)
+    } else {
+        share.min(f64::from(STRONG) - 1.0)
+    }
+}
+
+/// A file that passed the filters (its result without the picture, how good a match it is, and the share of that
+/// it keeps for missing words and stand-ins), and the length of its text.
+type Read = (Option<(Hit, f64, f64)>, usize);
+
+/// Lowers any percentage that is above the one before it.
+fn never_rising(hits: &mut [Hit]) {
+    let mut last = 100;
+    for hit in hits {
+        if let Some(score) = &mut hit.score {
+            *score = (*score).min(last);
+            last = *score;
+        }
+    }
+}
+
 /// What `Index::shrink` did, in bytes of the index file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShrinkReport {
@@ -189,30 +262,44 @@ impl Look {
 /// How slowly a lower place loses weight in `fuse`; 60 is the usual choice.
 const FUSE_K: f64 = 60.0;
 
+/// Places further down a list than this add nothing to a file another list has too, so that loading more of one
+/// list does not move files that are already shown.
+const FUSE_DEPTH: usize = 100;
+
 /// Merges ranked lists into one by Reciprocal Rank Fusion: a file earns 1 / (60 + place) from each list that
 /// has it, so the lists' own scores never have to be comparable. A file in several lists is shown once, as
-/// the earliest list describes it, and ties go to that list.
+/// the earliest list describes it, and ties go to that list. It keeps its highest percentage. Strong results
+/// then come before the others, and no percentage is above the one before it: a weak guess about a picture
+/// never pulls a strong text match down, nor is it lifted to one.
 pub fn fuse(lists: Vec<Vec<Hit>>) -> Vec<Hit> {
-    let mut merged: Vec<(f64, Hit)> = Vec::new();
+    // For each file: what it earned near the top of a list, else the most any list gave it.
+    let mut merged: Vec<(f64, f64, Hit)> = Vec::new();
     let mut at = std::collections::HashMap::new();
     for list in lists {
         for (place, hit) in list.into_iter().enumerate() {
             let earned = 1.0 / (FUSE_K + place as f64 + 1.0);
+            let top = if place < FUSE_DEPTH { earned } else { 0.0 };
             match at.get(&hit.id) {
                 Some(&i) => {
-                    let entry: &mut (f64, Hit) = &mut merged[i];
-                    entry.0 += earned;
+                    let entry: &mut (f64, f64, Hit) = &mut merged[i];
+                    entry.0 += top;
+                    entry.1 = entry.1.max(earned);
+                    entry.2.score = entry.2.score.max(hit.score);
                 }
                 None => {
                     at.insert(hit.id, merged.len());
-                    merged.push((earned, hit));
+                    merged.push((top, earned, hit));
                 }
             }
         }
     }
+    let weak = |hit: &Hit| hit.score.is_some_and(|s| s < STRONG);
+    let earned = |e: &(f64, f64, Hit)| if e.0 > 0.0 { e.0 } else { e.1 };
     // A stable sort keeps the order of the lists among equals.
-    merged.sort_by(|a, b| b.0.total_cmp(&a.0));
-    merged.into_iter().map(|(_, hit)| hit).collect()
+    merged.sort_by(|a, b| weak(&a.2).cmp(&weak(&b.2)).then(earned(b).total_cmp(&earned(a))));
+    let mut hits: Vec<Hit> = merged.into_iter().map(|(_, _, hit)| hit).collect();
+    never_rising(&mut hits);
+    hits
 }
 
 /// What the sidebar narrows a search to.
@@ -1109,18 +1196,22 @@ impl Index {
         let any = query.any || scope.mode == Mode::Any;
         let exact: Vec<Vec<String>> = query.words.iter().map(|w| vec![w.clone()]).collect();
         let none = HashSet::new();
-        let mut hits = self.matching(&query, scope, &exact, any, &none, limit)?;
+        let mut hits = self.matching(&query, scope, &exact, any, false, &none, limit)?;
+        // Added results are scored by themselves, and must not show more than the ones above them.
+        let best_first = scope.sort == Sort::Best;
 
         if scope.partial && !any && query.words.len() > 1 {
             let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
-            let mut some: Vec<Hit> = self
-                .matching(&query, scope, &exact, true, &none, limit)?
+            // The exact matches are among these too, so that many more are asked for.
+            let some: Vec<Hit> = self
+                .matching(&query, scope, &exact, true, true, &none, limit.saturating_add(hits.len()))?
                 .into_iter()
                 .filter(|h| !seen.contains(&h.id))
                 .collect();
-            // The most words first; a stable sort keeps the ranking among equals.
-            some.sort_by_key(|h| std::cmp::Reverse(h.matched));
             hits.extend(some.into_iter().take(limit.saturating_sub(hits.len())));
+            if best_first {
+                never_rising(&mut hits);
+            }
             return Ok(hits);
         }
         // Stand-in words only make sense for single words.
@@ -1147,10 +1238,13 @@ impl Index {
             return Ok(hits);
         }
         let seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
-        for hit in self.matching(&query, scope, &choices, any, &sense, limit)? {
+        for hit in self.matching(&query, scope, &choices, any, false, &sense, limit)? {
             if hits.len() < limit && !seen.contains(&hit.id) && hit.via.is_some() {
                 hits.push(hit);
             }
+        }
+        if best_first {
+            never_rising(&mut hits);
         }
         Ok(hits)
     }
@@ -1199,12 +1293,17 @@ impl Index {
     }
 
     /// Files containing, for every typed word, that word or one of its stand-ins.
+    ///
+    /// Sorted by best match, the likeliest files are read first and put in order by `percent`'s measure; the
+    /// rest follow as the database orders them.
+    #[allow(clippy::too_many_arguments)]
     fn matching(
         &self,
         query: &Query,
         scope: &Scope,
         choices: &[Vec<String>],
         any: bool,
+        most_words_first: bool,
         sense: &HashSet<String>,
         limit: usize,
     ) -> Result<Vec<Hit>> {
@@ -1252,25 +1351,37 @@ impl Index {
             // The first line of the stored text is the file name.
             Sort::Name => "lower(substr(texts.body, 1, instr(texts.body, char(10)))), files.path",
         };
-        let thumb = if scope.bare { "NULL" } else { "files.thumb" };
         let score = if mixed { "ranks.weight" } else if ranked { "bm25(texts)" } else { "NULL" };
+        // Only what is needed to choose: sorting whole texts and small pictures would be slow.
         let sql = format!(
-            "{ranks} SELECT files.id, files.path, files.kind, files.mtime, {thumb}, texts.body, {score}
+            "{ranks} SELECT files.id, files.path, {score}
              FROM texts JOIN files ON files.id = texts.rowid {join}
              WHERE {} ORDER BY {order}",
             clauses.join(" AND ")
         );
-        let mut statement = self.db.prepare(&sql)?;
-        let mut rows = statement.query(params_from_iter(args))?;
-        let mut hits = Vec::new();
-        let mut raw: Vec<Option<f64>> = Vec::new();
+        let found: Vec<(i64, String, Option<f64>)> = self
+            .db
+            .prepare(&sql)?
+            .query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // bm25 is negative, and the more negative the better.
+        let best_weight = found.iter().filter_map(|f| f.2).fold(0.0_f64, f64::min);
         let total = choices.len();
         let inspect = total > 0 || !query.exclude.is_empty() || query.near.is_some();
-        while let Some(row) = rows.next()? {
-            if hits.len() == limit {
-                break;
-            }
-            let body: String = row.get(5)?;
+        let by_quality = scope.sort == Sort::Best && total > 0;
+        // Counted from the end of today, so the order does not shift between one search and the next.
+        let today = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64 / 86_400 + 1) * 86_400;
+
+        let mut statement = self.db.prepare(
+            "SELECT files.path, files.kind, files.mtime, texts.body FROM files JOIN texts ON texts.rowid = files.id WHERE files.id = ?1",
+        )?;
+        // One file, if it passes the filters that need its text.
+        let mut read = |id: i64, weight: Option<f64>| -> Result<Read> {
+            let row = statement
+                .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))
+                .optional()?;
+            let Some((path, kind, mtime, body)) = row else { return Ok((None, 0)) };
+            let length = body.len();
             let lower = if inspect { body.to_lowercase() } else { String::new() };
             let mut terms = Vec::new();
             let mut via = Vec::new();
@@ -1290,7 +1401,7 @@ impl Index {
                 }
             }
             if total > 0 && (if any { matched == 0 } else { matched < total }) {
-                continue;
+                return Ok((None, length));
             }
             if query.category.is_some_and(|c| !c.fits(&body))
                 || query.exclude.iter().any(|x| lower.contains(x.as_str()))
@@ -1300,46 +1411,163 @@ impl Index {
                 || (query.has_secret && !query::contains_secret(&body))
                 || (query.has_qr && !body.contains("\nQR code: "))
             {
-                continue;
+                return Ok((None, length));
             }
-            let thumb: Option<Vec<u8>> = row.get(4)?;
-            let kind: String = row.get(2)?;
-            let look = match (&thumb, scope.group && kind == "image") {
-                (Some(thumb), true) => Look::new(thumb, &body),
-                _ => None,
-            };
-            raw.push(row.get(6)?);
-            hits.push(Hit {
-                id: row.get(0)?,
-                path: row.get(1)?,
+            let share = weight.filter(|_| best_weight < 0.0).map(|w| w / best_weight);
+            let mut factor = matched.max(1) as f64 / total.max(1) as f64;
+            if !via.is_empty() {
+                factor *= 0.6;
+            }
+            let mut quality = 0.0;
+            if by_quality {
+                let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let (mut in_body, mut in_name) = (0.0, 0.0);
+                for term in &terms {
+                    in_body += BODY_GRADES[grade(&lower, term)];
+                    in_name += NAME_GRADES[grade(&name, term)];
+                }
+                let words = terms.len().max(1) as f64;
+                let (in_body, in_name) = (in_body / words, in_name / words);
+                let days = (today - mtime / 1_000_000_000).max(0) as f64 / 86_400.0;
+                quality = (in_body * (BODY_WEIGHT + TEXT_WEIGHT * share.unwrap_or(0.0)) + NAME_WEIGHT * in_name)
+                    * (1.0 + RECENT_BOOST * 0.5_f64.powf(days / HALF_LIFE_DAYS));
+            }
+            let hit = Hit {
+                id,
+                path,
                 kind,
-                modified: row.get::<_, i64>(3)? / 1_000_000_000,
+                modified: mtime / 1_000_000_000,
                 similar: 0,
-                score: None,
+                // In the other orders: the share of the best text match.
+                score: share.filter(|_| !by_quality).map(|s| (s * factor * 100.0).round().clamp(1.0, 100.0) as u8),
                 sense: via.iter().any(|v| sense.contains(v)),
                 counts,
                 matched,
                 total,
-                look,
-                thumb,
+                look: None,
+                thumb: None,
                 snippet: snippet(&body, &terms),
                 via: (!via.is_empty()).then(|| via.join(", ")),
                 terms,
-            });
-        }
-        // Scores are negative, and the more negative the better. Show them against the best one.
-        let best = raw.iter().flatten().copied().fold(0.0_f64, f64::min);
-        if best < 0.0 {
-            for (hit, score) in hits.iter_mut().zip(&raw) {
-                let Some(score) = score else { continue };
-                let mut percent = score / best * 100.0 * (hit.matched.max(1) as f64 / hit.total.max(1) as f64);
-                if hit.via.is_some() {
-                    percent *= 0.6;
+            };
+            Ok((Some((hit, quality, factor)), length))
+        };
+
+        let mut pool: Vec<(Hit, f64, f64)> = Vec::new();
+        let mut taken = HashSet::new();
+        if by_quality || most_words_first {
+            let mut bytes = 0;
+            for at in self.likeliest(&found, choices, any)? {
+                if bytes >= POOL_BYTES {
+                    break;
                 }
-                hit.score = Some(percent.round().clamp(1.0, 100.0) as u8);
+                let (id, _, weight) = &found[at];
+                taken.insert(*id);
+                let (entry, length) = read(*id, *weight)?;
+                bytes += length;
+                pool.extend(entry);
             }
         }
+        // Should none of those pass the filters, the rest are measured against a plain whole word.
+        let best = Some(pool.iter().map(|p| p.1).fold(0.0_f64, f64::max)).filter(|&b| b > 0.0).unwrap_or(BODY_WEIGHT);
+        let words = |hit: &Hit| std::cmp::Reverse(if most_words_first { hit.matched } else { 0 });
+        if by_quality {
+            pool.sort_by(|a, b| words(&a.0).cmp(&words(&b.0)).then((b.1 * b.2).total_cmp(&(a.1 * a.2))).then(a.0.id.cmp(&b.0.id)));
+        } else {
+            // Read most likely first; put back as the database ordered them.
+            let place: HashMap<i64, usize> = found.iter().enumerate().map(|(at, f)| (f.0, at)).collect();
+            pool.sort_by_key(|p| (words(&p.0), place[&p.0.id]));
+        }
+
+        let mut picture = self.db.prepare("SELECT thumb FROM files WHERE id = ?1")?;
+        let mut finish = |mut hit: Hit| -> Result<Hit> {
+            if !scope.bare {
+                hit.thumb = picture.query_row([hit.id], |r| r.get(0)).optional()?.flatten();
+            }
+            if let (Some(thumb), true) = (&hit.thumb, scope.group && hit.kind == "image") {
+                let body: String = self.db.query_row("SELECT body FROM texts WHERE rowid = ?1", [hit.id], |r| r.get(0))?;
+                hit.look = Look::new(thumb, &body);
+            }
+            Ok(hit)
+        };
+        let scored = |mut hit: Hit, quality: f64, factor: f64| {
+            if by_quality {
+                hit.score = Some((percent(quality, best) * factor).round().clamp(1.0, 100.0) as u8);
+            }
+            hit
+        };
+        let mut hits = Vec::new();
+        for (hit, quality, factor) in pool {
+            if hits.len() == limit {
+                break;
+            }
+            hits.push(finish(scored(hit, quality, factor))?);
+        }
+        for (id, _, weight) in &found {
+            if hits.len() == limit {
+                break;
+            }
+            if taken.contains(id) {
+                continue;
+            }
+            if let (Some((hit, quality, factor)), _) = read(*id, *weight)? {
+                hits.push(finish(scored(hit, quality, factor))?);
+            }
+        }
+        if by_quality {
+            never_rising(&mut hits);
+        }
         Ok(hits)
+    }
+
+    /// Which of the files found are read before they are put in order, as places in `found`, likeliest first:
+    /// those named after the words, those with them as whole words, and the database's own first ones.
+    fn likeliest(&self, found: &[(i64, String, Option<f64>)], choices: &[Vec<String>], any: bool) -> Result<Vec<usize>> {
+        let mut named: Vec<(usize, usize)> = Vec::new();
+        for (at, (_, path, _)) in found.iter().enumerate() {
+            let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let best: usize = choices.iter().map(|options| options.iter().map(|o| grade(&name, o)).max().unwrap_or(0)).sum();
+            if best > 0 {
+                named.push((best, at));
+            }
+        }
+        named.sort_by_key(|&(best, at)| (std::cmp::Reverse(best), at));
+        let mut order: Vec<usize> = named.into_iter().take(POOL_EXTRA).map(|(_, at)| at).collect();
+
+        // When not everything is read, also those with the words as whole words.
+        if found.len() > POOL {
+            // The search index finds a word with a space, stop or line end around it without reading the texts.
+            let whole: Vec<String> = choices
+                .iter()
+                .map(|options| {
+                    let forms: Vec<String> = options
+                        .iter()
+                        .flat_map(|o| [format!(" {o} "), format!(" {o}."), format!(" {o},"), format!("\n{o} "), format!(" {o}\n")])
+                        .filter(|form| form.chars().count() >= 3)
+                        .map(|form| format!("\"{}\"", form.replace('"', "\"\"")))
+                        .collect();
+                    format!("({})", forms.join(" OR "))
+                })
+                .collect();
+            let place: HashMap<i64, usize> = found.iter().enumerate().map(|(at, f)| (f.0, at)).collect();
+            let mut statement = self.db.prepare("SELECT rowid FROM texts WHERE texts MATCH ?1 ORDER BY rank, rowid")?;
+            let mut rows = statement.query([whole.join(if any { " OR " } else { " AND " })])?;
+            let mut added = 0;
+            while let Some(row) = rows.next()? {
+                if added == POOL_EXTRA {
+                    break;
+                }
+                if let Some(&at) = place.get(&row.get(0)?) {
+                    order.push(at);
+                    added += 1;
+                }
+            }
+        }
+
+        order.extend(0..found.len().min(POOL));
+        let mut seen = HashSet::new();
+        order.retain(|at| seen.insert(*at));
+        Ok(order)
     }
 
     /// Where these files are, in the same order. Those no longer indexed are left out.
