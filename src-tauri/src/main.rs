@@ -259,6 +259,7 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
 
     let image = match file.kind {
         Kind::Text => None,
+        _ if too_large(&file.path, file.kind) => None,
         Kind::Image => {
             let bytes = std::fs::read(&file.path).map_err(fail)?;
             let mime = image::guess_format(&bytes).map_err(fail)?.to_mime_type();
@@ -339,8 +340,10 @@ struct Overview {
     /// Files and project folders left out by the code rules, at the last look.
     skipped_code: usize,
     skipped_projects: usize,
-    /// Camera photos left unread because only screenshots are read.
+    /// Camera photos whose text is not read because only screenshots are.
     skipped_photos: usize,
+    /// Files found by name only, because they are too large.
+    too_large: usize,
 }
 
 /// How many files contain each typed word, for the chips under the search box.
@@ -410,6 +413,7 @@ async fn overview(indexer: State<'_, Indexer>, folders: State<'_, FolderList>) -
         skipped_code: skipped.0,
         skipped_projects: skipped.1,
         skipped_photos: index.setting("skipped_photos").map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0),
+        too_large: index.too_large_count().map_err(fail)?,
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         autostart: platform::autostart_enabled(),
         index_bytes: index_size(&db),
@@ -450,10 +454,20 @@ async fn rescan(reread: bool, clear: bool, indexer: State<'_, Indexer>) -> Reply
     Ok(())
 }
 
+const TOO_LARGE: &str = "This file is too large to show a picture of.";
+
+/// A file too large to be read is not opened to be drawn either.
+fn too_large(path: &Path, kind: Kind) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > kind.limit_for(path))
+}
+
 /// A larger picture than the list's, made on demand for the grid.
 #[tauri::command]
 async fn thumbnail(id: i64) -> Reply<String> {
     let file = open_index()?.file(id).map_err(fail)?;
+    if too_large(&file.path, file.kind) {
+        return Err(TOO_LARGE.into());
+    }
     let picture = match file.kind {
         Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, 1, 50).map_err(fail)?,
@@ -474,6 +488,9 @@ async fn page_thumb(id: i64, page: usize) -> Reply<String> {
     let file = open_index()?.file(id).map_err(fail)?;
     if file.kind != Kind::Pdf {
         return Err("only PDFs have pages".into());
+    }
+    if too_large(&file.path, file.kind) {
+        return Err(TOO_LARGE.into());
     }
     let picture = render_page(&file.path, page, 24).map_err(fail)?;
     let mut jpeg = Cursor::new(Vec::new());
@@ -501,6 +518,9 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
             (!found.is_empty()).then_some((i + 1, found))
         })
         .ok_or("nothing to show")?;
+    if too_large(&file.path, file.kind) {
+        return Err(TOO_LARGE.into());
+    }
     let picture = match file.kind {
         Kind::Image => read_picture(&file.path)?,
         Kind::Pdf => render_page(&file.path, page, 100).map_err(fail)?,
@@ -746,14 +766,15 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
     let setting = |key: &str| index.setting(key).ok().flatten().unwrap_or_else(|| "default".into());
     let (vectors, waiting) = index.meaning_progress().map_err(fail)?;
     Ok(format!(
-        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}, skipped as too slow {}\n\
+        "Findling {}\nSystem: {} ({})\nFolders: {}\nFiles: {} (pictures {}, PDFs {}, text and documents {}), unreadable {}, skipped as too slow {}, too large and found by name only {}\n\
          Index size: {} bytes\nMemory in use: {} MB, reading restarted for memory {} times\nReading: {}, speed {}, pause on battery {}\nCode files included: {}\n\
-         Text in pictures: {}, photos read: {}, camera photos left unread {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
+         Text in pictures: {}, photos read: {}, camera photos without their text read {}\nMeaning model: {}, switch {}, words understood {}, waiting {}\nLast problem: {}\n",
         app.package_info().version,
         system,
         std::env::consts::ARCH,
         index.roots().map_err(fail)?.len(),
         counts.all, counts.image, counts.pdf, counts.text, counts.failed, counts.slow,
+        index.too_large_count().map_err(fail)?,
         index_size(&db),
         status.memory_mb,
         status.memory_resets,
