@@ -894,12 +894,12 @@ impl Index {
             })
         };
 
-        // Drop what is gone. A missing root (say, an unplugged drive) keeps its entries.
+        // Drop what is gone. A missing root or the target of a link (say, an unplugged drive) keeps its entries.
         let absent: Vec<&String> = roots.iter().filter(|r| !Path::new(r).exists()).collect();
         let mut gone = Vec::new();
         for (path, (id, _, _)) in &known {
             let file = Path::new(path);
-            let kept_for_later = absent.iter().any(|r| file.starts_with(r));
+            let kept_for_later = absent.iter().any(|r| file.starts_with(r)) || rules.behind_dead_link(file);
             let orphan = !roots.iter().any(|r| file.starts_with(r));
             // What the rules now leave out is forgotten too; the files stay on disk.
             let ruled_out = (!include_code && (extract::is_code(file) || rules.in_project(file)))

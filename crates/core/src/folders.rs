@@ -162,6 +162,16 @@ impl Rules {
             .any(|p| *links.entry(p.to_path_buf()).or_insert_with(|| p.is_symlink()))
     }
 
+    /// Whether a path goes through a linked folder that is still there but leads nowhere right now, like one on an
+    /// unplugged drive. A link to a single file has nothing below it.
+    pub(crate) fn behind_dead_link(&self, file: &Path) -> bool {
+        let Some(root) = self.roots.iter().find(|r| file.starts_with(r)) else { return false };
+        file.ancestors()
+            .skip(1)
+            .take_while(|p| *p != Path::new(root) && p.starts_with(root))
+            .any(|p| p.is_symlink() && !p.exists())
+    }
+
     /// Every file to look at under one added folder, with links followed where that is safe. Paths are as
     /// reached under the added folder.
     pub(crate) fn files(&mut self, root: &str) -> Vec<PathBuf> {
@@ -442,6 +452,21 @@ mod tests {
         refresh(&mut index);
         assert_eq!(index.search("heron", 50).unwrap().len(), 3);
         drop(tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_on_an_unplugged_drive_keeps_its_entries() {
+        let (_tmp, docs, mut index) = setup();
+        let drive = docs.parent().unwrap().join("drive");
+        put(drive.join("music/a.txt"), "stork song");
+        std::os::unix::fs::symlink(drive.join("music"), docs.join("music")).unwrap();
+        refresh(&mut index);
+        fs::rename(&drive, docs.parent().unwrap().join("away")).unwrap();
+        assert_eq!(refresh(&mut index).removed, 0);
+        assert_eq!(found(&index, &docs, "stork"), ["music/a.txt"]);
+        fs::remove_file(docs.join("music")).unwrap();
+        assert_eq!(refresh(&mut index).removed, 1);
     }
 
     #[cfg(unix)]
