@@ -326,7 +326,7 @@ pub fn contains_secret(text: &str) -> bool {
     text.lines().any(|line| {
         let lower = line.to_lowercase();
         ["password", "passwd", "secret", "api_key", "apikey", "token"].iter().any(|label| {
-            lower.find(label).is_some_and(|at| {
+            lower.match_indices(label).any(|(at, _)| {
                 // Cut from the lowercase copy: a letter such as "İ" changes length there, so places do not carry over.
                 let rest = lower[at + label.len()..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
                 let rest = rest.trim_start();
@@ -341,10 +341,20 @@ pub fn contains_secret(text: &str) -> bool {
 
 pub fn contains_email(text: &str) -> bool {
     text.split_whitespace().any(|w| {
-        w.split_once('@').is_some_and(|(name, host)| {
-            !name.is_empty() && host.trim_end_matches(|c: char| !c.is_alphanumeric()).contains('.')
+        w.split_once('@').is_some_and(|(name, rest)| {
+            let host = rest.split(|c: char| !(c.is_alphanumeric() || is_mark(c) || ".-".contains(c))).next().unwrap_or_default();
+            // It has to end in two letters or more, or a package such as react@19.0.1 would count.
+            !name.is_empty()
+                && host.trim_end_matches(['.', '-']).rsplit_once('.').is_some_and(|(domain, end)| {
+                    !domain.is_empty() && end.chars().count() >= 2 && end.chars().all(|c| c.is_alphabetic() || is_mark(c))
+                })
         })
     })
+}
+
+/// Vowel signs and the like, which scripts such as Hindi's write as characters of their own.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{0900}'..='\u{0DFF}' | '\u{0E00}'..='\u{0EFF}') && !c.is_whitespace()
 }
 
 /// The words of a text that are worth correcting a typo towards.
@@ -472,6 +482,22 @@ mod tests {
         assert!(close("c x x x a x b x c", &["a", "b", "c"], 4));
         assert!(!close("a x x b x x c", &["a", "b", "c"], 5));
         assert!(!close("a b", &["a", "missing"], 9));
+    }
+
+    #[test]
+    fn looks_at_every_label_and_only_at_real_email_hosts() {
+        for text in ["password reset. New password: hunter2x", "token expired, token=abc123def", "New password: hunter2x"] {
+            assert!(contains_secret(text), "{text}");
+        }
+        for text in ["password reset. Choose a new password soon", "secret of the secret garden: a long story"] {
+            assert!(!contains_secret(text), "{text}");
+        }
+        for text in ["mail a.b@ex-ample.co.uk.", "<me@example.com>", "me@example.com's inbox", "me@example.com/x", "पता me@उदाहरण.भारत"] {
+            assert!(contains_email(text), "{text}");
+        }
+        for text in ["npm i react@19.0.1", "react@19.0.1-rc.1", "git@github:org/repo", "user@host.x", "meet @ 5.pm", "@types.node"] {
+            assert!(!contains_email(text), "{text}");
+        }
     }
 
     #[test]
