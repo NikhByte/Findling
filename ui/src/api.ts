@@ -26,6 +26,8 @@ export interface Preview {
   page_count: number;
   match_pages: number[];
   image: string | null;
+  /** The picture's real width, when `image` is a smaller copy of it. */
+  full_width: number | null;
   marks: { term: number; x: number; y: number; w: number; h: number }[];
   boxes: { text: string; x: number; y: number; w: number; h: number }[];
   lines: { number: number; text: string }[];

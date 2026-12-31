@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { bytes, fileName, folderName, fades, shortDate, type Preview } from './api';
 import { Details } from './Details';
 import { Highlight } from './Highlight';
@@ -97,9 +98,26 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
   }, [preview.path]);
   useEffect(showMatch, [preview, fit, percent, matchAt, marked]);
 
+  // A large picture arrives fitted to the screen. Looking closer than that fetches the file itself.
+  const [sharp, setSharp] = useState<{ of: string; src: string } | null>(null);
+  const source = sharp && sharp.of === preview.image ? sharp.src : preview.image;
+  const sharpen = () => {
+    const shown = picture.current;
+    const fitted = preview.image;
+    if (!shown?.complete || !fitted || !preview.full_width || source !== fitted) return;
+    if (shown.clientWidth * window.devicePixelRatio <= shown.naturalWidth * 1.02) return;
+    invoke<string>('full_picture', { id: preview.id })
+      .then((src) => setSharp({ of: fitted, src }))
+      .catch(() => {});
+  };
+  // A new picture is checked when it has loaded.
+  useEffect(sharpen, [fit, percent]);
+  // Zoom is counted from the real size, whichever copy is on screen.
+  const realWidth = () => preview.full_width ?? picture.current?.naturalWidth ?? 0;
+
   const zoom = (factor: number) => {
     const shown = picture.current;
-    const now = shown && shown.naturalWidth ? (shown.clientWidth / shown.naturalWidth) * 100 : percent;
+    const now = shown && realWidth() ? (shown.clientWidth / realWidth()) * 100 : percent;
     setPercent(Math.round(Math.min(400, Math.max(10, now * factor))));
     setFit('percent');
   };
@@ -227,18 +245,24 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
             onPointerCancel={() => { panning.current = null; setDrag(null); }}
           >
             <img
-              src={preview.image}
+              src={source ?? undefined}
               alt={fileName(preview.path)}
               ref={picture}
-              onLoad={showMatch}
+              onLoad={() => {
+                // Swapping in the sharper copy must not move what is being looked at.
+                if (source === preview.image) {
+                  showMatch();
+                  sharpen();
+                }
+              }}
               draggable={false}
               className="block"
               style={
-                fit === 'percent' && picture.current?.naturalWidth
-                  ? { maxWidth: 'none', width: `${(picture.current.naturalWidth * percent) / 100}px` }
+                fit === 'percent' && realWidth()
+                  ? { maxWidth: 'none', width: `${(realWidth() * percent) / 100}px` }
                   : fit === 'height'
                     ? { maxWidth: '100%', maxHeight: 'calc(100vh - 260px)' }
-                    : { maxWidth: '100%' }
+                    : { maxWidth: '100%', width: preview.full_width ?? undefined }
               }
             />
             {preview.marks.map((m, i) => (

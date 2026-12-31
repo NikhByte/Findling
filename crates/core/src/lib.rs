@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use walkdir::DirEntry;
 
@@ -396,6 +396,9 @@ const FAILED_SLOW: i64 = 2;
 const PICTURE_ONLY: i64 = 1;
 const NAME_ONLY: i64 = 2;
 
+/// Kept in `PRAGMA user_version` once the whole setup has run. Raise it when the setup changes.
+const SCHEMA_VERSION: i64 = 3;
+
 /// Runs `work` on its own thread and waits at most `limit` for it. `None` means it was too slow: the work is told
 /// to stop at its next safe point, and its thread is kept in `late` so the next file can wait for it to end.
 fn run_within<T: Send + 'static>(
@@ -520,6 +523,15 @@ impl Index {
         }
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
+        let read_limit = std::env::var("FINDLING_READ_LIMIT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(READ_LIMIT, Duration::from_secs);
+        // Nearly every open finds the index ready. The window opens it for each thing it asks, so nothing more
+        // is done then.
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= SCHEMA_VERSION {
+            return Ok(Self { db, meaning: None, clip: None, read_limit });
+        }
         let fresh = db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))? == 0;
         if fresh {
             // Lets free pages go back to the disk a few at a time. Only possible before the first table exists;
@@ -553,11 +565,9 @@ impl Index {
         if fresh {
             db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, '0')", [TIDY_COUNT])?;
         }
-        let read_limit = std::env::var("FINDLING_READ_LIMIT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(READ_LIMIT, Duration::from_secs);
         let mut index = Self { db, meaning: None, clip: None, read_limit };
+        // Two programs may set up at once, so only one at a time looks for missing columns and adds them.
+        let columns = Transaction::new_unchecked(&index.db, TransactionBehavior::Immediate)?;
         // An index made before content hashes existed gets the column.
         let has_hash = index
             .db
@@ -573,6 +583,7 @@ impl Index {
         if !has_partial {
             index.db.execute("ALTER TABLE files ADD COLUMN partial INTEGER NOT NULL DEFAULT 0", [])?;
         }
+        columns.commit()?;
         index.watch_picture_vectors()?;
         index.upgrade()?;
         Ok(index)
@@ -600,10 +611,11 @@ impl Index {
         Ok(())
     }
 
-    /// An index made by 0.1 has no word list yet. Build it from the stored text, once.
+    /// The last step of the setup: marks the index as ready. One made by 0.1 has no word list yet, so it is built
+    /// from the stored text first, once.
     fn upgrade(&mut self) -> Result<()> {
         let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
-        if version(&self.db)? >= 2 {
+        if version(&self.db)? >= SCHEMA_VERSION {
             return Ok(());
         }
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -615,8 +627,8 @@ impl Index {
             }
             drop(rows);
             drop(bodies);
-            tx.execute_batch("PRAGMA user_version = 2")?;
         }
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         tx.commit()?;
         Ok(())
     }

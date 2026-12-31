@@ -2027,3 +2027,57 @@ fn a_limited_look_leaves_linked_folders_to_a_full_one() {
     fs::remove_file(docs.join("folder/link")).unwrap();
     assert_eq!(refresh_paths(&mut index, &[docs.join("folder/link")]).removed, 1);
 }
+
+#[test]
+fn an_index_at_version_2_is_brought_up_to_date_and_keeps_its_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    // An old one: marked as version 2, without the `hash` column, the other tables or the triggers.
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(&format!(
+        "CREATE TABLE roots (path TEXT PRIMARY KEY);
+         CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+             mtime INTEGER NOT NULL, size INTEGER NOT NULL, failed INTEGER NOT NULL, pages TEXT NOT NULL, thumb BLOB);
+         {TEXTS};
+         CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO files (id, path, kind, mtime, size, failed, pages) VALUES (7, '/x/note.txt', 'text', 1, 2, 0, '[]');
+         INSERT INTO texts (rowid, body) VALUES (7, 'note.txt\nquarterly figures');
+         PRAGMA user_version = 2;"
+    ))
+    .unwrap();
+    drop(old);
+    let index = Index::open(&path).unwrap();
+    let version: i64 = index.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    let columns: i64 = index.db.query_row("SELECT count(*) FROM pragma_table_info('files') WHERE name = 'hash'", [], |r| r.get(0)).unwrap();
+    assert_eq!(columns, 1);
+    assert_eq!(index.search("quarterly", 10).unwrap()[0].id, 7);
+}
+
+#[test]
+fn opening_a_ready_index_runs_no_setup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.db");
+    let index = Index::open(&path).unwrap();
+    // Any setup statement would bring this table back.
+    index.db.execute_batch("DROP TABLE saved").unwrap();
+    drop(index);
+    let index = Index::open(&path).unwrap();
+    let there: i64 = index.db.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'saved'", [], |r| r.get(0)).unwrap();
+    assert_eq!(there, 0);
+}
+
+#[test]
+fn an_older_index_can_be_opened_by_several_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    for round in 0..20 {
+        let path = tmp.path().join(format!("{round}.db"));
+        let index = Index::open(&path).unwrap();
+        index.db.execute_batch("ALTER TABLE files DROP COLUMN hash; PRAGMA user_version = 2").unwrap();
+        drop(index);
+        let open: Vec<_> = (0..4).map(|_| { let path = path.clone(); std::thread::spawn(move || Index::open(&path).map(|_| ())) }).collect();
+        for one in open {
+            one.join().unwrap().unwrap();
+        }
+    }
+}

@@ -3,6 +3,7 @@
 mod handoff;
 mod indexer;
 mod platform;
+mod preview;
 #[cfg(target_os = "linux")]
 mod provider;
 mod trashing;
@@ -36,6 +37,12 @@ fn fail(e: impl std::fmt::Display) -> String {
 
 fn open_index() -> Reply<Index> {
     Index::open(&default_db_path().map_err(fail)?).map_err(fail)
+}
+
+/// Runs work that reads the index, pictures or other files off the async threads, so one slow command does not
+/// hold up all the others.
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> Reply<T> + Send + 'static) -> Reply<T> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(fail)?
 }
 
 /// What the index takes on disk, with the changes that wait beside it to be merged in.
@@ -89,7 +96,22 @@ async fn select_all(
     lookalikes: Option<bool>,
     indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Picked>> {
-    let hits = matches(query, kind, folder, sort, false, mode, partial, true, usize::MAX, lookalikes, &indexer)?;
+    let indexer = indexer.inner().clone();
+    off_thread(move || selection(query, kind, folder, sort, mode, partial, lookalikes, &indexer)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selection(
+    query: String,
+    kind: Option<String>,
+    folder: Option<String>,
+    sort: String,
+    mode: String,
+    partial: bool,
+    lookalikes: Option<bool>,
+    indexer: &Indexer,
+) -> Reply<Vec<Picked>> {
+    let hits = matches(query, kind, folder, sort, false, mode, partial, true, usize::MAX, lookalikes, indexer)?;
     let picked = hits.into_iter().map(|h| Picked { id: h.id, path: h.path, score: h.score }).collect();
     // Thousands of texts were read on the way; hand that memory back.
     platform::release_memory();
@@ -122,7 +144,24 @@ async fn search(
     lookalikes: Option<bool>,
     indexer: State<'_, Indexer>,
 ) -> Reply<Vec<Card>> {
-    let hits = matches(query, kind, folder, sort, group, mode, partial, false, limit, lookalikes, &indexer)?;
+    let indexer = indexer.inner().clone();
+    off_thread(move || cards(query, kind, folder, sort, group, mode, partial, limit, lookalikes, &indexer)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cards(
+    query: String,
+    kind: Option<String>,
+    folder: Option<String>,
+    sort: String,
+    group: bool,
+    mode: String,
+    partial: bool,
+    limit: usize,
+    lookalikes: Option<bool>,
+    indexer: &Indexer,
+) -> Reply<Vec<Card>> {
+    let hits = matches(query, kind, folder, sort, group, mode, partial, false, limit, lookalikes, indexer)?;
     Ok(hits
         .into_iter()
         .map(|h| Card {
@@ -202,8 +241,7 @@ fn matches(
 /// Links, emails, amounts, dates and reference numbers found in a file's text.
 #[tauri::command]
 async fn info(id: i64) -> Reply<Vec<findling_core::info::Found>> {
-    let file = open_index()?.file(id).map_err(fail)?;
-    Ok(findling_core::info::find(&file.body))
+    off_thread(move || Ok(findling_core::info::find(&open_index()?.file(id).map_err(fail)?.body))).await
 }
 
 #[derive(Serialize)]
@@ -222,6 +260,22 @@ struct LineBox {
     h: f32,
 }
 
+/// The picture as it is on disk, for looking closer than the fitted copy in the preview allows.
+#[tauri::command]
+async fn full_picture(id: i64) -> Reply<String> {
+    off_thread(move || {
+        let file = open_index()?.file(id).map_err(fail)?;
+        if file.kind != Kind::Image {
+            return Err("only pictures have a full size".into());
+        }
+        if too_large(&file.path, file.kind) {
+            return Err(TOO_LARGE.into());
+        }
+        preview::original(&file.path)
+    })
+    .await
+}
+
 #[derive(Serialize)]
 struct Preview {
     id: i64,
@@ -231,6 +285,8 @@ struct Preview {
     page_count: usize,
     match_pages: Vec<usize>,
     image: Option<String>,
+    /// The picture's real width, set only when `image` is a smaller copy of it.
+    full_width: Option<u32>,
     marks: Vec<Mark>,
     boxes: Vec<LineBox>,
     lines: Vec<PreviewLine>,
@@ -241,6 +297,10 @@ struct Preview {
 
 #[tauri::command]
 async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Preview> {
+    off_thread(move || read_preview(id, terms, page)).await
+}
+
+fn read_preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Preview> {
     let file = open_index()?.file(id).map_err(fail)?;
     let words = terms;
     let match_pages: Vec<usize> = file
@@ -262,20 +322,12 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
         .map(|l| LineBox { text: l.text.clone(), x: l.x0, y: l.y0, w: l.x1 - l.x0, h: l.y1 - l.y0 })
         .collect();
 
-    let image = match file.kind {
+    let shown = match file.kind {
         Kind::Text => None,
         _ if too_large(&file.path, file.kind) => None,
-        Kind::Image => {
-            let bytes = std::fs::read(&file.path).map_err(fail)?;
-            let mime = image::guess_format(&bytes).map_err(fail)?.to_mime_type();
-            Some(data_url(mime, &bytes))
-        }
+        Kind::Image => Some(preview::picture(&file.path)?),
         // A damaged or locked PDF has no picture; the window says so.
-        Kind::Pdf => render_page(&file.path, page, 110).ok().and_then(|drawn| {
-            let mut png = Cursor::new(Vec::new());
-            drawn.write_to(&mut png, image::ImageFormat::Png).ok()?;
-            Some(data_url("image/png", png.get_ref()))
-        }),
+        Kind::Pdf => preview::pdf_page(&file.path, page).ok(),
     };
 
     let mut lines = Vec::new();
@@ -315,7 +367,8 @@ async fn preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Prev
         page,
         page_count,
         match_pages,
-        image,
+        image: shown.as_ref().map(|s| s.url.clone()),
+        full_width: shown.and_then(|s| s.full_width),
         marks,
         boxes,
         lines,
@@ -359,8 +412,11 @@ struct Overview {
 /// How many files contain each typed word, for the chips under the search box.
 #[tauri::command]
 async fn word_counts(query: String, kind: Option<String>, folder: Option<String>) -> Reply<Vec<WordCount>> {
-    let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), ..Scope::default() };
-    open_index()?.word_counts(&query, &scope).map_err(fail)
+    off_thread(move || {
+        let scope = Scope { kind: kind.as_deref(), folder: folder.as_deref(), ..Scope::default() };
+        open_index()?.word_counts(&query, &scope).map_err(fail)
+    })
+    .await
 }
 
 /// The folder list goes through the path of every file, and the window asks for it every moment. So it is kept,
@@ -389,7 +445,11 @@ impl FolderList {
 }
 
 #[tauri::command]
-async fn overview(indexer: State<'_, Indexer>, folders: State<'_, FolderList>) -> Reply<Overview> {
+async fn overview(app: tauri::AppHandle) -> Reply<Overview> {
+    off_thread(move || read_overview(&app.state::<Indexer>(), &app.state::<FolderList>())).await
+}
+
+fn read_overview(indexer: &Indexer, folders: &FolderList) -> Reply<Overview> {
     let index = open_index()?;
     let roots = index.roots().map_err(fail)?;
     let home = dirs::home_dir().unwrap_or_default();
@@ -440,39 +500,55 @@ async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) ->
     if !SETTINGS.contains(&key.as_str()) {
         return Err("unknown setting".into());
     }
-    open_index()?.set_setting(&key, &value).map_err(fail)?;
-    if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" || key == "photos" {
-        indexer.rescan();
-    }
-    Ok(())
+    let indexer = indexer.inner().clone();
+    off_thread(move || {
+        open_index()?.set_setting(&key, &value).map_err(fail)?;
+        if key == "paused" || key == "include_code" || key == "meaning" || key == "pictures" || key == "photos" {
+            indexer.rescan();
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 async fn set_excluded(path: String, exclude: bool, indexer: State<'_, Indexer>) -> Reply<()> {
-    open_index()?.set_excluded(&path, exclude).map_err(fail)?;
-    indexer.rescan();
-    Ok(())
+    let indexer = indexer.inner().clone();
+    off_thread(move || {
+        open_index()?.set_excluded(&path, exclude).map_err(fail)?;
+        indexer.rescan();
+        Ok(())
+    })
+    .await
 }
 
 /// Indexes a skipped project folder after all, or takes that back.
 #[tauri::command]
 async fn include_project(path: String, include: bool, indexer: State<'_, Indexer>) -> Reply<()> {
-    open_index()?.set_project_included(&path, include).map_err(fail)?;
-    indexer.rescan();
-    Ok(())
+    let indexer = indexer.inner().clone();
+    off_thread(move || {
+        open_index()?.set_project_included(&path, include).map_err(fail)?;
+        indexer.rescan();
+        Ok(())
+    })
+    .await
 }
 
 /// `reread` reads every file again; `clear` empties the index first.
 #[tauri::command]
 async fn rescan(reread: bool, clear: bool, indexer: State<'_, Indexer>) -> Reply<()> {
-    let mut index = open_index()?;
-    if clear {
-        index.clear().map_err(fail)?;
-    } else if reread {
-        index.reread_all().map_err(fail)?;
-    }
-    indexer.rescan();
-    Ok(())
+    let indexer = indexer.inner().clone();
+    off_thread(move || {
+        let mut index = open_index()?;
+        if clear {
+            index.clear().map_err(fail)?;
+        } else if reread {
+            index.reread_all().map_err(fail)?;
+        }
+        indexer.rescan();
+        Ok(())
+    })
+    .await
 }
 
 const TOO_LARGE: &str = "This file is too large to show a picture of.";
@@ -485,6 +561,10 @@ fn too_large(path: &Path, kind: Kind) -> bool {
 /// A larger picture than the list's, made on demand for the grid.
 #[tauri::command]
 async fn thumbnail(id: i64) -> Reply<String> {
+    off_thread(move || grid_picture(id)).await
+}
+
+fn grid_picture(id: i64) -> Reply<String> {
     let file = open_index()?.file(id).map_err(fail)?;
     if too_large(&file.path, file.kind) {
         return Err(TOO_LARGE.into());
@@ -506,6 +586,10 @@ async fn thumbnail(id: i64) -> Reply<String> {
 /// A small picture of one PDF page (counting from 1), for the page strip in the preview.
 #[tauri::command]
 async fn page_thumb(id: i64, page: usize) -> Reply<String> {
+    off_thread(move || strip_picture(id, page)).await
+}
+
+fn strip_picture(id: i64, page: usize) -> Reply<String> {
     let file = open_index()?.file(id).map_err(fail)?;
     if file.kind != Kind::Pdf {
         return Err("only PDFs have pages".into());
@@ -513,10 +597,7 @@ async fn page_thumb(id: i64, page: usize) -> Reply<String> {
     if too_large(&file.path, file.kind) {
         return Err(TOO_LARGE.into());
     }
-    let picture = render_page(&file.path, page, 24).map_err(fail)?;
-    let mut jpeg = Cursor::new(Vec::new());
-    picture.thumbnail(140, 200).to_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).map_err(fail)?;
-    Ok(data_url("image/jpeg", jpeg.get_ref()))
+    preview::pdf_thumb(&file.path, page).map(|shown| shown.url.clone())
 }
 
 #[derive(Serialize)]
@@ -529,6 +610,10 @@ struct Crop {
 /// The part of a picture or PDF page around the first match, for the result list.
 #[tauri::command]
 async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
+    off_thread(move || cut_crop(id, terms)).await
+}
+
+fn cut_crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
     let file = open_index()?.file(id).map_err(fail)?;
     let (page, found) = file
         .pages
@@ -543,8 +628,8 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
         return Err(TOO_LARGE.into());
     }
     let picture = match file.kind {
-        Kind::Image => read_picture(&file.path)?,
-        Kind::Pdf => render_page(&file.path, page, 100).map_err(fail)?,
+        Kind::Image => std::sync::Arc::new(read_picture(&file.path)?),
+        Kind::Pdf => preview::pdf_pixels(&file.path, page, 100)?,
         Kind::Text => return Err("text files have no picture".into()),
     };
     let (w, h) = (picture.width() as f32, picture.height() as f32);
@@ -578,6 +663,12 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[tauri::command]
 async fn undo_trash(paths: Vec<String>, indexer: State<'_, Indexer>) -> Reply<Vec<String>> {
+    let indexer = indexer.inner().clone();
+    off_thread(move || restore(paths, &indexer)).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn restore(paths: Vec<String>, indexer: &Indexer) -> Reply<Vec<String>> {
     let count = paths.len();
     let left = trashing::restore(paths)?;
     if left.len() < count {
@@ -597,6 +688,10 @@ async fn undo_trash(_paths: Vec<String>) -> Reply<Vec<String>> {
 /// Puts the chosen files on the clipboard, so they can be pasted into a file manager.
 #[tauri::command]
 async fn copy_files(ids: Vec<i64>, app: tauri::AppHandle) -> Reply<usize> {
+    off_thread(move || files_to_clipboard(ids, app)).await
+}
+
+fn files_to_clipboard(ids: Vec<i64>, app: tauri::AppHandle) -> Reply<usize> {
     let paths = open_index()?.paths(&ids).map_err(fail)?;
     platform::copy_files(&app, paths)
 }
@@ -604,6 +699,10 @@ async fn copy_files(ids: Vec<i64>, app: tauri::AppHandle) -> Reply<usize> {
 /// Puts the picture, or a PDF page, on the clipboard. The web view cannot do this itself.
 #[tauri::command]
 async fn copy_image(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
+    off_thread(move || picture_to_clipboard(id, page, app)).await
+}
+
+fn picture_to_clipboard(id: i64, page: usize, app: tauri::AppHandle) -> Reply<()> {
     let file = open_index()?.file(id).map_err(fail)?;
     let picture = match file.kind {
         Kind::Image => read_picture(&file.path)?,
@@ -632,11 +731,15 @@ fn read_picture(path: &Path) -> Reply<image::DynamicImage> {
 /// Moves an indexed file to the desktop's trash, from where it can be restored. `path` is what the window showed.
 #[tauri::command]
 async fn trash_item(id: i64, path: String) -> Reply<()> {
-    trashing::trash_shown(&mut open_index()?, id, &path)
+    off_thread(move || trashing::trash_shown(&mut open_index()?, id, &path)).await
 }
 
 #[tauri::command]
 async fn open_path(path: String) -> Reply<()> {
+    off_thread(move || open_folder(path)).await
+}
+
+fn open_folder(path: String) -> Reply<()> {
     // Only the places the app itself shows: its data folder and added folders.
     let index = open_index()?;
     let target = Path::new(&path);
@@ -651,12 +754,12 @@ async fn open_path(path: String) -> Reply<()> {
 
 #[tauri::command]
 async fn set_autostart(on: bool) -> Reply<()> {
-    platform::set_autostart(on)
+    off_thread(move || platform::set_autostart(on)).await
 }
 
 #[tauri::command]
 async fn set_saved(query: String, keep: bool) -> Reply<()> {
-    open_index()?.set_saved(&query, keep).map_err(fail)
+    off_thread(move || open_index()?.set_saved(&query, keep).map_err(fail)).await
 }
 
 /// Adds what it can and reports the rest.
@@ -677,7 +780,8 @@ fn add(paths: Vec<PathBuf>, indexer: &Indexer) -> Reply<()> {
 
 #[tauri::command]
 async fn add_paths(paths: Vec<PathBuf>, indexer: State<'_, Indexer>) -> Reply<()> {
-    add(paths, &indexer)
+    let indexer = indexer.inner().clone();
+    off_thread(move || add(paths, &indexer)).await
 }
 
 /// How many items pasted from the clipboard were new to the index, and how many were already covered.
@@ -691,6 +795,11 @@ struct Pasted {
 /// zeros, when the clipboard holds something else.
 #[tauri::command]
 async fn paste_files(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Reply<Pasted> {
+    let indexer = indexer.inner().clone();
+    off_thread(move || add_from_clipboard(app, &indexer)).await
+}
+
+fn add_from_clipboard(app: tauri::AppHandle, indexer: &Indexer) -> Reply<Pasted> {
     let found: Vec<PathBuf> = platform::clipboard_files(&app).into_iter().filter(|p| p.exists()).collect();
     let roots = open_index()?.roots().map_err(fail)?;
     // A file inside a folder that is already indexed needs nothing.
@@ -698,31 +807,44 @@ async fn paste_files(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
         found.into_iter().partition(|p| roots.iter().any(|r| p.starts_with(r)));
     let added = fresh.len();
     if added > 0 {
-        add(fresh, &indexer)?;
+        add(fresh, indexer)?;
     }
     Ok(Pasted { added, known: known.len() })
 }
 
 #[tauri::command]
 async fn pick(app: tauri::AppHandle, folders: bool, indexer: State<'_, Indexer>) -> Reply<()> {
+    let indexer = indexer.inner().clone();
+    off_thread(move || choose(app, folders, &indexer)).await
+}
+
+fn choose(app: tauri::AppHandle, folders: bool, indexer: &Indexer) -> Reply<()> {
     let dialog = app.dialog().file();
     let picked = if folders { dialog.blocking_pick_folders() } else { dialog.blocking_pick_files() };
     let Some(picked) = picked else {
         return Ok(());
     };
-    add(picked.into_iter().filter_map(|p| p.into_path().ok()).collect(), &indexer)
+    add(picked.into_iter().filter_map(|p| p.into_path().ok()).collect(), indexer)
 }
 
 #[tauri::command]
 async fn remove_root(path: String, indexer: State<'_, Indexer>) -> Reply<()> {
-    open_index()?.remove_root(&path).map_err(fail)?;
-    indexer.rescan();
-    Ok(())
+    let indexer = indexer.inner().clone();
+    off_thread(move || {
+        open_index()?.remove_root(&path).map_err(fail)?;
+        indexer.rescan();
+        Ok(())
+    })
+    .await
 }
 
 /// Takes an id, so only indexed files can be opened.
 #[tauri::command]
 async fn open_item(id: i64, folder: bool) -> Reply<()> {
+    off_thread(move || open_file(id, folder)).await
+}
+
+fn open_file(id: i64, folder: bool) -> Reply<()> {
     let file = open_index()?.file(id).map_err(fail)?;
     if folder { platform::reveal(&file.path) } else { platform::open(&file.path) }
 }
@@ -778,6 +900,10 @@ struct Unread {
 /// Paths of the files that could not be read, and of those skipped because they took too long.
 #[tauri::command]
 async fn unreadable() -> Reply<Unread> {
+    off_thread(unread_paths).await
+}
+
+fn unread_paths() -> Reply<Unread> {
     let index = open_index()?;
     Ok(Unread { failed: index.failed_paths(200).map_err(fail)?, slow: index.slow_paths(200).map_err(fail)? })
 }
@@ -785,6 +911,11 @@ async fn unreadable() -> Reply<Unread> {
 /// A plain-text report for a bug report: versions, counts and settings. No file names or contents.
 #[tauri::command]
 async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Reply<String> {
+    let indexer = indexer.inner().clone();
+    off_thread(move || report(app, &indexer)).await
+}
+
+fn report(app: tauri::AppHandle, indexer: &Indexer) -> Reply<String> {
     let index = open_index()?;
     let counts = index.counts().map_err(fail)?;
     let status = indexer.status();
@@ -843,7 +974,7 @@ async fn shrink_index(indexer: State<'_, Indexer>) -> Reply<findling_core::Shrin
 /// Words that start with what was typed, for the search box.
 #[tauri::command]
 async fn suggest(prefix: String) -> Reply<Vec<String>> {
-    open_index()?.suggest(&prefix, 6).map_err(fail)
+    off_thread(move || open_index()?.suggest(&prefix, 6).map_err(fail)).await
 }
 
 /// Name and the `is:` search each one stands for, in the order they are shown.
@@ -869,6 +1000,10 @@ struct Collection {
 /// The categories that have something in them, then the user's own folders with the most files, for the home band.
 #[tauri::command]
 async fn collections() -> Reply<Vec<Collection>> {
+    off_thread(home_collections).await
+}
+
+fn home_collections() -> Reply<Vec<Collection>> {
     let index = open_index()?;
     let mut found = Vec::new();
     for (label, key) in COLLECTIONS {
@@ -887,7 +1022,7 @@ async fn collections() -> Reply<Vec<Collection>> {
 /// Files per month, newest first, for the home band.
 #[tauri::command]
 async fn timeline() -> Reply<Vec<(String, usize)>> {
-    open_index()?.timeline(18).map_err(fail)
+    off_thread(|| open_index()?.timeline(18).map_err(fail)).await
 }
 
 /// The small centred search window. Shown if hidden, hidden if it is already in front.
@@ -1040,7 +1175,7 @@ fn main() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
-            search, select_all, duplicates, preview, info, suggest, timeline, collections, hide_window, open_main, take_query, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, include_project, rescan, thumbnail,
+            search, select_all, duplicates, preview, info, suggest, timeline, collections, hide_window, open_main, take_query, unreadable, shrink_index, paste_files, diagnostics, page_thumb, full_picture, overview, word_counts, set_saved, set_setting, set_excluded, include_project, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .build(tauri::generate_context!())
