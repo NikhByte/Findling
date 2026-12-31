@@ -3,6 +3,10 @@ description: Report a bug in Findling
 title: "[Bug]: "
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. Please remove private paths, usernames, tokens, and file contents from anything you paste below — a trimmed log or a description of the error is enough.
   - type: textarea
     id: what-happened
     attributes:
@@ -24,7 +28,19 @@ body:
     id: findling-version
     attributes:
       label: Findling version
-      placeholder: e.g. v0.1.0
+      description: The exact version or commit you ran, so we know whether this is already fixed.
+      placeholder: e.g. v0.1.0, or a commit hash if you built from source
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How did you install Findling?
+      options:
+        - Cargo install
+        - Release binary
+        - Built from source
+        - Other (say how in Additional context)
     validations:
       required: true
   - type: dropdown
@@ -35,12 +51,42 @@ body:
         - Windows
         - macOS
         - Linux
-        - Other
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      placeholder: e.g. Windows 11 23H2, macOS 15.2, Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: shell-terminal
+    attributes:
+      label: Shell / terminal
+      description: Which shell and terminal you ran Findling from. If you used a GUI instead, say so.
+      placeholder: e.g. PowerShell 7 in Windows Terminal, bash in GNOME Terminal, zsh in iTerm2
+    validations:
+      required: true
+  - type: dropdown
+    id: config-state
+    attributes:
+      label: Configuration
+      description: Was this with the default config, or had you changed anything? If you changed it, paste the relevant part under Logs / output (with private paths removed).
+      options:
+        - Default config / no config file
+        - Custom config
+        - Not sure
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Logs or error output
-      description: Paste any relevant logs or error messages. Please remove anything private first.
-      render: shell
+      label: Logs / output
+      description: Paste the relevant error output or log lines, and the relevant config if you use a custom one. Trim anything private first. If there was no output, write none.
+      placeholder: Paste error output or log lines here
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Anything else that helps — screenshots, how often it happens, or an install method not listed above.
