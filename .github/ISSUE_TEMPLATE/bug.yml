@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a bug in Findling
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. Please do not post private files or screenshots — Findling is about your files, so check anything you attach or paste for private paths, usernames, and file contents first.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: findling-version
+    attributes:
+      label: Findling version
+      placeholder: e.g. 0.5.3
+    validations:
+      required: true
+  - type: input
+    id: distribution
+    attributes:
+      label: Linux distribution and version
+      placeholder: e.g. Ubuntu 26.04
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Optional — if you can, paste the text from Settings → Copy diagnostics here. Check it for private paths or file names first, and trim anything you do not want to share.
+      placeholder: Paste the Copy diagnostics text here (optional)
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Anything else that helps — how often it happens, or whether it also happens with a fresh config.
