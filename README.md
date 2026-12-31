@@ -5,13 +5,15 @@ and screenshots on your own computer, and nothing is sent anywhere.
 
 ![Searching "timeout" finds the words inside a screenshot and in a text note; the match is boxed on the image](docs/media/search-screenshot.png)
 
-Version 0.5.0, in development (see [PLAN.md](PLAN.md)). Linux only for now.
+Version 0.5.3, in development (see [PLAN.md](PLAN.md)). Linux only for now.
 
 ## What it does
 
 - Add folders or single files, by button or by dropping them on the window
-- Reads Markdown, text, HTML, JSON, CSV, PDF (scanned pages too), Word, Excel, PowerPoint, OpenDocument and
-  EPUB files, and images, including the text inside screenshots
+- Reads Markdown, text, CSV, PDF (scanned pages too), Word, Excel, PowerPoint, OpenDocument, EPUB and `.eml`
+  email files, and images (PNG, JPEG, WebP, BMP), including the text inside screenshots
+- Source code, data files such as JSON, HTML and XML, and software project folders are left out unless you
+  turn them on in Settings
 - Search as you type, with partial words; every word has to match
 - Matches are highlighted in the preview. On images and scanned pages the match is boxed
 - Open the file or its folder, copy its text
@@ -27,21 +29,20 @@ Version 0.5.0, in development (see [PLAN.md](PLAN.md)). Linux only for now.
 - Settings: theme, pause, keep running in the tray, start at sign-in, rebuild the index
 - `has:link`, `has:email` and `has:secret` filters (secrets are a best guess: known key shapes, private keys, "password = value")
 - QR codes in screenshots are read, so their contents are searchable (re-read old images from Settings)
-- Results show the part of the picture around the match; S/M/L sizes, resizable list, grid size slider
-- Several words: all must match. Chips show each word's file count; All / Any / Exact phrase; `"phrase"`, `a OR b`, `-word`, `near:3`
+- Results show the part of the picture around the match; small, medium or large results, resizable list, grid size slider
+- Several words: chips show each word's file count; All / Any / Exact phrase; `"phrase"`, `a OR b`, `-word`, `near:3`
 - Match percentage, a Relevance filter, how often each word appears, a colour per word
-- Filters menu: date, type, size, pages, contains (link, email, key, QR), folder
-- Near-identical screenshots are folded into one result; "≈ Group" turns it off
-- Trash has an Undo; "With source" copies text followed by the file name and page
+- Filter menus: date, category, type, size, pages, contains (link, email, password or key, QR code), folder
+- Near-identical screenshots are folded into one result; the View menu turns that off
+- Trash has an Undo; "Copy text with source" adds the file name and page
 - New and changed files are picked up within moments while the app is open
-- Home band before you type: collections (receipts, tickets, chats, documents, screenshots) and a timeline by month
+- Home band before you type: collections (screenshots, camera photos, WhatsApp, bills and receipts, tickets, documents, downloads and your folders with the most files) and a timeline by month
 - Search box suggests words from your own files (Tab completes) and remembers recent searches
 - Ctrl or Shift click picks several results to copy paths, open or trash together; Space is a quick look
 - "Found in this file" lists links, emails, amounts, dates and order numbers, each with Copy
 - Results can be dragged out into a file manager or another app
 - Quick-open window: `findling-app --quick` shows a small search window, Enter opens the file
 - Press Super and type: results appear in the GNOME overview (installed with the `.deb`)
-- Also reads Word, Excel, PowerPoint, OpenDocument, EPUB and `.eml` email files
 
 ![Searching "4,800" finds the amount on a scanned invoice PDF and boxes it on the page](docs/media/search-scanned-pdf.png)
 
@@ -59,7 +60,7 @@ Download the `.deb` from the [releases page](https://github.com/NikhByte/Findlin
 sudo apt install ./Findling_<version>_amd64.deb
 ```
 
-It includes the text recognition models and pulls in `poppler-utils`.
+It includes the text recognition and picture models and pulls in `poppler-utils`.
 
 I have built and run it on Ubuntu 26.04 (kernel 7.0). I haven't tried other distributions yet.
 
@@ -99,10 +100,10 @@ and images through text recognition models (PaddleOCR, as ONNX files) that run o
 The text goes into a SQLite database using FTS5 with the trigram tokenizer, which is what makes
 partial words work. Watched folders are followed as files change, with a slower full check as a safety net.
 
-The app has no network code. The text recognition models ship inside the installer, and the only
+The app has no network code. The text recognition and picture models ship inside the installer, and the only
 download is `scripts/get-models.sh`, which you run when building the package.
 
-It never changes or deletes your files.
+It never changes your files. A file is moved to the trash only when you ask for that.
 
 ### Where things are kept
 
@@ -116,8 +117,7 @@ index and leaves the files alone. To start over, close the app and delete `index
 
 ## Not yet
 
-AppImage, tray icon, start at login, and filters. Only the first 100 pages of a PDF are read.
-HTML files are searched with their tags included.
+Only the first 100 pages of a PDF are read. HTML files are searched with their tags included.
 
 ## Building
 
@@ -131,7 +131,7 @@ sudo apt install libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev l
 npm --prefix ui install && npm --prefix ui run build
 cargo build --release -p findling-app --features custom-protocol
 
-# optional: fetch the text recognition models and build the .deb
+# optional: fetch the models and build the .deb
 scripts/get-models.sh
 cargo install tauri-cli --version "^2" --locked
 cargo tauri build --config src-tauri/tauri.package.json                      # .deb
