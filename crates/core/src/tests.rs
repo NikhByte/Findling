@@ -2207,3 +2207,30 @@ fn a_phrase_broken_over_lines_still_ranks_as_whole_words() {
     assert_eq!(hits[0].score, Some(100));
     assert!(hits[1].score.is_some_and(|s| s < 70), "{:?}", hits[1].score);
 }
+
+#[test]
+fn folders_and_short_words_ignore_the_case_of_accented_letters() {
+    let (_tmp, docs, mut index) = setup();
+    for folder in ["École [2024]", "ΟΔΟΣ"] {
+        fs::create_dir(docs.join(folder)).unwrap();
+    }
+    fs::write(docs.join("École [2024]/a.txt"), "ÖL und Éa, kettle").unwrap();
+    fs::write(docs.join("ΟΔΟΣ/b.txt"), "nothing here").unwrap();
+    refresh(&mut index);
+    let plain = Scope::default();
+
+    for query in ["in:École", "in:école", "in:ÉCOLE", "in:\"école [2024]\"", "öl", "ÖL", "éa", "éa kettle", "\"éa\""] {
+        assert_eq!(found_in(&index, query, &plain), ["a.txt"], "{query}");
+    }
+    assert_eq!(found_in(&index, "in:οδος", &plain), ["b.txt"]);
+    assert!(found_in(&index, "in:\"école [2025]\"", &plain).is_empty());
+    // With a longer word beside it, a file may have only the short one.
+    let any = Scope { mode: Mode::Any, ..Scope::default() };
+    assert_eq!(found_in(&index, "öl nothing", &any), ["a.txt", "b.txt"]);
+    assert_eq!(counts(&index, "öl éa"), [("öl".to_owned(), 1), ("éa".to_owned(), 1)]);
+    // The number on a folder's button is what clicking it finds.
+    for (name, count) in index.albums(8, 1).unwrap() {
+        assert_eq!(found_in(&index, &format!("in:\"{name}\""), &plain).len(), count, "{name}");
+        assert_eq!(count, 1, "{name}");
+    }
+}

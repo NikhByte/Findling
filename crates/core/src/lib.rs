@@ -1490,9 +1490,9 @@ impl Index {
                     args.push(wanted.into());
                 }
                 None => {
-                    for piece in word.split(' ') {
-                        clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
-                        args.push(piece.to_owned().into());
+                    for (clause, forms) in word.split(' ').map(has_short) {
+                        clauses.push(clause);
+                        args.extend(forms);
                     }
                 }
             }
@@ -1570,9 +1570,9 @@ impl Index {
                     .collect();
                 full_text.push(format!("({})", alternatives.join(" OR ")));
             } else if !any {
-                for piece in options[0].split(' ') {
-                    clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
-                    args.push(piece.to_owned().into());
+                for (clause, forms) in options[0].split(' ').map(has_short) {
+                    clauses.push(clause);
+                    args.extend(forms);
                 }
             } else {
                 // One part of a phrase is enough to narrow with.
@@ -1588,8 +1588,9 @@ impl Index {
             ranks = "WITH ranks AS MATERIALIZED (SELECT rowid AS id, bm25(texts) AS weight FROM texts WHERE texts MATCH ?)";
             join = "LEFT JOIN ranks ON ranks.id = files.id";
             args.insert(0, full_text.join(" OR ").into());
-            clauses.push(format!("(ranks.id IS NOT NULL{})", " OR instr(lower(texts.body), ?) > 0".repeat(short.len())));
-            args.extend(short.into_iter().map(Value::from));
+            let (either, forms): (Vec<String>, Vec<Vec<Value>>) = short.iter().map(|word| has_short(word)).unzip();
+            clauses.push(format!("(ranks.id IS NOT NULL OR {})", either.join(" OR ")));
+            args.extend(forms.into_iter().flatten());
         } else if ranked {
             clauses.push("texts MATCH ?".to_owned());
             args.push(full_text.join(if any { " OR " } else { " AND " }).into());
@@ -1875,6 +1876,34 @@ impl Index {
 }
 
 /// Rough relative width of a character in a proportional font.
+/// The forms a lowercase letter can take in a text or a path. SQLite's `lower` and `LIKE` only know a to z.
+fn cases(c: char) -> Vec<char> {
+    let mut upper = c.to_uppercase();
+    let mut forms = vec![c];
+    if let (Some(u), None) = (upper.next(), upper.next()) {
+        if u != c {
+            forms.push(u);
+        }
+        // Greek has two small letters for it.
+        if u == 'Σ' {
+            forms.push(if c == 'σ' { 'ς' } else { 'σ' });
+        }
+    }
+    forms
+}
+
+/// An SQL condition that holds when the text has this word of one or two letters, in any case.
+fn has_short(word: &str) -> (String, Vec<Value>) {
+    let mut forms = vec![String::new()];
+    for c in word.chars() {
+        // `lower` takes care of a to z.
+        let ends = if c.is_ascii() { vec![c] } else { cases(c) };
+        forms = forms.iter().flat_map(|f| ends.iter().map(move |e| format!("{f}{e}"))).collect();
+    }
+    let sql = vec!["instr(lower(texts.body), ?) > 0"; forms.len()].join(" OR ");
+    (format!("({sql})"), forms.into_iter().map(Value::from).collect())
+}
+
 /// The conditions that do not depend on the words: type, folders and dates.
 fn filters(query: &Query, scope: &Scope) -> (Vec<String>, Vec<Value>) {
     let mut clauses = vec!["1".to_owned()];
@@ -1885,9 +1914,17 @@ fn filters(query: &Query, scope: &Scope) -> (Vec<String>, Vec<Value>) {
     }
     for folder in &query.folders {
         // A folder anywhere in the path whose name starts with what was typed.
-        let escaped = folder.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-        clauses.push("files.path LIKE ? ESCAPE '\\'".to_owned());
-        args.push(format!("%/{escaped}%/%").into());
+        let pattern: String = folder
+            .chars()
+            .map(|c| match cases(c).as_slice() {
+                // Signs that mean something to GLOB are taken literally.
+                [_] if "*?[".contains(c) => format!("[{c}]"),
+                [_] => c.to_string(),
+                both => format!("[{}]", both.iter().collect::<String>()),
+            })
+            .collect();
+        clauses.push("files.path GLOB ?".to_owned());
+        args.push(format!("*/{pattern}*/*").into());
     }
     if let Some(category) = query.category {
         clauses.push(category.clause().to_owned());
