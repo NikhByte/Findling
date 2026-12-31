@@ -1,18 +1,15 @@
+import { matches, type Span } from './matches';
+
 /** Each word keeps its own colour here and on the pictures: see `data-t` in the stylesheet. */
-export function Highlight({ text, words }: { text: string; words: string[] }) {
+export function Highlight({ text, words, spans }: { text: string; words: string[]; spans?: Span[] }) {
   if (words.length === 0) return <>{text}</>;
-  const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  // With one capture group, the odd-numbered parts are the matches.
-  const parts = text.split(new RegExp(`(${escaped.join('|')})`, 'gi'));
-  return (
-    <>
-      {parts.map((part, i) =>
-        i % 2 ? (
-          <mark key={i} data-t={Math.max(0, words.findIndex((w) => w.toLowerCase() === part.toLowerCase())) % 5}>{part}</mark>
-        ) : (
-          part
-        ),
-      )}
-    </>
-  );
+  const parts = [];
+  let end = 0;
+  // A caller with several lines works the stretches out for all of them, as a phrase may run over two.
+  for (const [from, to, term] of spans ?? matches([text], words)[0]) {
+    parts.push(text.slice(end, from), <mark key={from} data-t={term % 5}>{text.slice(from, to)}</mark>);
+    end = to;
+  }
+  parts.push(text.slice(end));
+  return <>{parts}</>;
 }

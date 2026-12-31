@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use findling_core::extract::render_page;
 use findling_core::library::{Counts, Folder};
-use findling_core::{default_db_path, marks, Index, Kind, Mark, Mode, Scope, Sort, WordCount};
+use findling_core::{default_db_path, first_line, marks, Index, Kind, Mark, Mode, Scope, Sort, WordCount};
 use handoff::{PendingQuery, QuickBlur, WindowMemory};
 use indexer::{Indexer, Status};
 use serde::Serialize;
@@ -333,14 +333,7 @@ fn read_preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Previ
     let mut lines = Vec::new();
     if file.kind == Kind::Text {
         // Show a window of a long file that contains the first match.
-        let first = file
-            .body
-            .lines()
-            .position(|l| {
-                let lower = l.to_lowercase();
-                words.iter().any(|w| lower.contains(w.as_str()))
-            })
-            .unwrap_or(0);
+        let first = first_line(&file.body, &words).unwrap_or(0);
         lines = file
             .body
             .lines()

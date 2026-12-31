@@ -102,6 +102,17 @@ fn grade(text: &str, word: &str) -> usize {
     best
 }
 
+/// The ways a phrase is usually written where it is broken: the index holds line ends as they are, so each is
+/// asked for. Single words are left as they are.
+fn line_breaks(options: &[String]) -> Vec<String> {
+    let Some(phrase) = options.first().filter(|o| o.contains(' ')) else { return options.to_vec() };
+    let mut forms = vec![phrase.clone()];
+    for (at, _) in phrase.match_indices(' ') {
+        forms.extend(["\n", "\r\n", "  "].map(|gap| format!("{}{gap}{}", &phrase[..at], &phrase[at + 1..])));
+    }
+    forms
+}
+
 /// A file's share of the best one. A file that has the words as words stays strong however good the best is,
 /// and one with them only inside other words does not look strong next to it.
 fn percent(quality: f64, best: f64) -> f64 {
@@ -1473,21 +1484,38 @@ impl Index {
         for word in &query.words {
             let mut clauses = clauses.clone();
             let mut args = args.clone();
-            if word.chars().count() >= 3 {
-                clauses.push("texts MATCH ?".to_owned());
-                args.push(format!("\"{}\"", word.replace('"', "\"\"")).into());
-            } else {
-                clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
-                args.push(word.clone().into());
+            match query::indexable(word) {
+                Some(wanted) => {
+                    clauses.push("texts MATCH ?".to_owned());
+                    args.push(wanted.into());
+                }
+                None => {
+                    for piece in word.split(' ') {
+                        clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
+                        args.push(piece.to_owned().into());
+                    }
+                }
             }
-            let sql = format!(
-                "SELECT count(*) FROM texts JOIN files ON files.id = texts.rowid WHERE {}",
-                clauses.join(" AND ")
-            );
-            let files: i64 = self.db.query_row(&sql, params_from_iter(args), |r| r.get(0))?;
-            counts.push(WordCount { word: word.clone(), files: files as usize });
+            let from = format!("FROM texts JOIN files ON files.id = texts.rowid WHERE {}", clauses.join(" AND "));
+            let files = if word.contains(' ') {
+                self.count_texts(&from, args, |body| query::has_phrase(&body.to_lowercase(), word))?
+            } else {
+                self.db.query_row(&format!("SELECT count(*) {from}"), params_from_iter(args), |r| r.get::<_, i64>(0))? as usize
+            };
+            counts.push(WordCount { word: word.clone(), files });
         }
         Ok(counts)
+    }
+
+    /// How many of the files that `from` selects have a text that passes.
+    fn count_texts(&self, from: &str, args: Vec<Value>, passes: impl Fn(&str) -> bool) -> Result<usize> {
+        let mut statement = self.db.prepare(&format!("SELECT texts.body {from}"))?;
+        let mut rows = statement.query(params_from_iter(args))?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += usize::from(passes(row.get_ref(0)?.as_str()?));
+        }
+        Ok(count)
     }
 
     /// Words in the index that are one slip away from a typed one.
@@ -1527,8 +1555,13 @@ impl Index {
         let mut full_text = Vec::new();
         let mut short = Vec::new();
         for options in choices {
+            let phrase = options[0].contains(' ');
+            if let Some(wanted) = query::indexable(&options[0]).filter(|_| phrase) {
+                full_text.push(format!("({wanted})"));
+                continue;
+            }
             // The trigram index needs three characters; shorter words are scanned.
-            if options[0].chars().count() >= 3 {
+            if !phrase && options[0].chars().count() >= 3 {
                 let alternatives: Vec<String> = options
                     .iter()
                     .filter(|o| o.chars().count() >= 3)
@@ -1537,10 +1570,13 @@ impl Index {
                     .collect();
                 full_text.push(format!("({})", alternatives.join(" OR ")));
             } else if !any {
-                clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
-                args.push(options[0].clone().into());
+                for piece in options[0].split(' ') {
+                    clauses.push("instr(lower(texts.body), ?) > 0".to_owned());
+                    args.push(piece.to_owned().into());
+                }
             } else {
-                short.push(options[0].clone());
+                // One part of a phrase is enough to narrow with.
+                short.extend(options[0].split(' ').max_by_key(|p| p.len()).map(str::to_owned));
             }
         }
         let ranked = !full_text.is_empty();
@@ -1588,6 +1624,9 @@ impl Index {
         // Counted from the end of today, so the order does not shift between one search and the next.
         let today = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64 / 86_400 + 1) * 86_400;
 
+        // Phrases are compared with line ends and runs of spaces as one space.
+        let spaced = query.words.iter().chain(&query.exclude).any(|w| w.contains(' '));
+
         let mut statement = self.db.prepare(
             "SELECT files.path, files.kind, files.mtime, texts.body FROM files JOIN texts ON texts.rowid = files.id WHERE files.id = ?1",
         )?;
@@ -1599,13 +1638,19 @@ impl Index {
             let Some((path, kind, mtime, body)) = row else { return Ok((None, 0)) };
             let length = body.len();
             let lower = if inspect { body.to_lowercase() } else { String::new() };
+            // Most files that have the words of a phrase do not have the phrase. Those are left before any copying.
+            if !any && choices.iter().any(|c| c[0].contains(' ') && !query::has_phrase(&lower, &c[0])) {
+                return Ok((None, length));
+            }
+            let lower = if spaced { query::flat(&lower) } else { lower };
             let mut terms = Vec::new();
             let mut via = Vec::new();
             let mut counts = Vec::new();
             let mut matched = 0;
             for options in choices {
                 let typed = &options[0];
-                let found = if options.len() == 1 && !any || lower.contains(typed.as_str()) {
+                // A phrase was only narrowed down by its words, so it is always looked for.
+                let found = if options.len() == 1 && !any && !typed.contains(' ') || lower.contains(typed.as_str()) {
                     Some(typed.clone())
                 } else {
                     options[1..].iter().find(|o| has_word(&lower, o)).inspect(|o| via.push((*o).clone())).cloned()
@@ -1637,6 +1682,7 @@ impl Index {
             let mut quality = 0.0;
             if by_quality {
                 let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let name = if spaced { query::flat(&name) } else { name };
                 let (mut in_body, mut in_name) = (0.0, 0.0);
                 for term in &terms {
                     in_body += BODY_GRADES[grade(&lower, term)];
@@ -1742,6 +1788,7 @@ impl Index {
         let mut named: Vec<(usize, usize)> = Vec::new();
         for (at, (_, path, _)) in found.iter().enumerate() {
             let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let name = query::flat(&name);
             let best: usize = choices.iter().map(|options| options.iter().map(|o| grade(&name, o)).max().unwrap_or(0)).sum();
             if best > 0 {
                 named.push((best, at));
@@ -1753,18 +1800,18 @@ impl Index {
         // When not everything is read, also those with the words as whole words.
         if found.len() > POOL {
             // The search index finds a word with a space, stop or line end around it without reading the texts.
-            let whole: Vec<String> = choices
-                .iter()
-                .map(|options| {
-                    let forms: Vec<String> = options
-                        .iter()
-                        .flat_map(|o| [format!(" {o} "), format!(" {o}."), format!(" {o},"), format!("\n{o} "), format!(" {o}\n")])
-                        .filter(|form| form.chars().count() >= 3)
-                        .map(|form| format!("\"{}\"", form.replace('"', "\"\"")))
-                        .collect();
-                    format!("({})", forms.join(" OR "))
-                })
-                .collect();
+            let any_of = |words: &[String]| {
+                let forms: Vec<String> = words
+                    .iter()
+                    .flat_map(|o| {
+                        [format!(" {o} "), format!(" {o}."), format!(" {o},"), format!("\n{o} "), format!(" {o}\n"), format!("\n{o}\n"), format!(" {o}\r")]
+                    })
+                    .filter(|form| form.chars().count() >= 3)
+                    .map(|form| format!("\"{}\"", form.replace('"', "\"\"")))
+                    .collect();
+                format!("({})", forms.join(" OR "))
+            };
+            let whole: Vec<String> = choices.iter().map(|options| any_of(&line_breaks(options))).collect();
             let place: HashMap<i64, usize> = found.iter().enumerate().map(|(at, f)| (f.0, at)).collect();
             let mut statement = self.db.prepare("SELECT rowid FROM texts WHERE texts MATCH ?1 ORDER BY rank, rowid")?;
             let mut rows = statement.query([whole.join(if any { " OR " } else { " AND " })])?;
@@ -1888,7 +1935,15 @@ fn glyph_width(c: char) -> f32 {
 /// Where the words sit on a page. Positions inside a line are estimated from character widths.
 pub fn marks(lines: &[TextLine], words: &[String]) -> Vec<Mark> {
     let mut marks = Vec::new();
-    for line in lines {
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    // A phrase can run over two lines, so phrases are looked for in all of them at once.
+    let phrases: Vec<(usize, usize, usize, usize)> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.contains(' '))
+        .flat_map(|(term, w)| phrase_parts(&texts, w).into_iter().map(move |(line, from, count)| (line, term, from, count)))
+        .collect();
+    for (number, line) in lines.iter().enumerate() {
         // One lowercase letter per original one, so positions line up.
         let lower: String = line.text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
         // Running width before each character of the original text.
@@ -1897,20 +1952,72 @@ pub fn marks(lines: &[TextLine], words: &[String]) -> Vec<Mark> {
             widths.push(widths.last().unwrap() + glyph_width(c));
         }
         let total = widths.last().unwrap().max(1.0);
-        for (term, word) in words.iter().enumerate() {
+        let mark = |term: usize, first: usize, count: usize| {
+            let start = widths[first] / total;
+            let share = (widths[first + count] - widths[first]) / total;
+            // The estimate can be off by part of a letter, so leave some room each side.
+            let room = (line.x1 - line.x0) / lower.chars().count().max(1) as f32 * 0.5;
+            let left = (line.x0 + (line.x1 - line.x0) * start - room).max(line.x0);
+            let right = (line.x0 + (line.x1 - line.x0) * (start + share) + room).min(line.x1);
+            Mark { term, x: left, y: line.y0, w: right - left, h: line.y1 - line.y0 }
+        };
+        for (term, word) in words.iter().enumerate().filter(|(_, w)| !w.contains(' ')) {
             for (at, found) in lower.match_indices(word.as_str()) {
-                let first = lower[..at].chars().count();
-                let start = widths[first] / total;
-                let share = (widths[first + found.chars().count()] - widths[first]) / total;
-                // The estimate can be off by part of a letter, so leave some room each side.
-                let room = (line.x1 - line.x0) / lower.chars().count().max(1) as f32 * 0.5;
-                let left = (line.x0 + (line.x1 - line.x0) * start - room).max(line.x0);
-                let right = (line.x0 + (line.x1 - line.x0) * (start + share) + room).min(line.x1);
-                marks.push(Mark { term, x: left, y: line.y0, w: right - left, h: line.y1 - line.y0 });
+                marks.push(mark(term, lower[..at].chars().count(), found.chars().count()));
             }
         }
+        marks.extend(phrases.iter().filter(|p| p.0 == number).map(|&(_, term, from, count)| mark(term, from, count)));
     }
     marks
+}
+
+/// Where a phrase is in lines of text, whatever spaces and line ends are between its words. One stretch for each
+/// line a match touches: the line, the first character in it and how many, in the order they are read.
+fn phrase_parts(lines: &[&str], phrase: &str) -> Vec<(usize, usize, usize)> {
+    let mut joined = String::new();
+    // For each character of `joined`: its line and place there.
+    let mut places = Vec::new();
+    for (number, line) in lines.iter().enumerate() {
+        // The line end counts as a space after the last character.
+        for (at, c) in line.chars().chain([' ']).enumerate() {
+            let c = c.to_lowercase().next().unwrap_or(c);
+            if !c.is_whitespace() {
+                joined.push(c);
+            } else if !joined.ends_with(' ') {
+                joined.push(' ');
+            } else {
+                continue;
+            }
+            places.push((number, at));
+        }
+    }
+    let mut parts = Vec::new();
+    let (mut bytes, mut chars) = (0, 0);
+    for (at, found) in joined.match_indices(phrase) {
+        chars += joined[bytes..at].chars().count();
+        bytes = at;
+        let mut part: Option<(usize, usize, usize)> = None;
+        for (&(line, place), _) in places[chars..].iter().zip(found.chars()).filter(|(_, c)| *c != ' ') {
+            match &mut part {
+                // Runs of spaces were dropped, so a stretch reaches to its last character, however far that is.
+                Some(part) if part.0 == line => part.2 = place + 1 - part.1,
+                _ => parts.extend(part.replace((line, place, 1))),
+            }
+        }
+        parts.extend(part);
+    }
+    parts
+}
+
+/// The first line of a text that has one of the words, or where a phrase begins.
+pub fn first_line(body: &str, words: &[String]) -> Option<usize> {
+    let lines: Vec<&str> = body.lines().collect();
+    let single = lines.iter().position(|line| {
+        let lower = line.to_lowercase();
+        words.iter().any(|w| !w.contains(' ') && lower.contains(w.as_str()))
+    });
+    let phrases = words.iter().filter(|w| w.contains(' ')).filter_map(|w| Some(phrase_parts(&lines, w).first()?.0));
+    phrases.chain(single).min()
 }
 
 fn snippet(body: &str, words: &[String]) -> String {
@@ -1924,10 +2031,23 @@ fn snippet(body: &str, words: &[String]) -> String {
         Some(line.chars().skip(start).take(SNIPPET_CHARS).collect::<String>())
     });
     found
+        .or_else(|| across_lines(lines.clone(), words))
         .or_else(|| lines.find(|l| !l.trim().is_empty()).map(|l| l.chars().take(SNIPPET_CHARS).collect()))
         .unwrap_or_else(|| name.to_owned())
         .trim()
         .to_owned()
+}
+
+/// A phrase that no single line holds is shown from the text with its lines joined.
+fn across_lines<'a>(lines: impl Iterator<Item = &'a str>, words: &[String]) -> Option<String> {
+    if !words.iter().any(|w| w.contains(' ')) {
+        return None;
+    }
+    let text = query::flat(&lines.collect::<Vec<_>>().join("\n"));
+    let lower = text.to_lowercase();
+    let first = words.iter().filter_map(|w| lower.find(w.as_str())).min()?;
+    let start = lower[..first].chars().count().saturating_sub(30);
+    Some(text.chars().skip(start).take(SNIPPET_CHARS).collect())
 }
 
 fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {

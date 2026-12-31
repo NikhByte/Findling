@@ -89,6 +89,52 @@ fn tokens(input: &str) -> Vec<(String, bool)> {
     found
 }
 
+/// A text with every run of spaces and line ends made one space, so that a phrase is found across them.
+pub fn flat(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Whether the text has the word, or the words of a phrase one after another with any spaces and line ends
+/// between them. Nothing is copied, so it is cheap to ask of every file that might.
+pub fn has_phrase(text: &str, phrase: &str) -> bool {
+    let mut words = phrase.split(' ');
+    let first = words.next().unwrap_or_default();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(first).map(|at| from + at) {
+        let mut rest = &text[at + first.len()..];
+        let follows = words.clone().all(|word| {
+            let next = rest.trim_start();
+            let after = next.strip_prefix(word).filter(|_| next.len() < rest.len());
+            rest = after.unwrap_or(rest);
+            after.is_some()
+        });
+        if follows {
+            return true;
+        }
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// What the trigram index can be asked for: the word, or all words of a phrase that have three letters or more.
+/// The index holds line ends as they are, so a file it gives for a phrase still has to be looked at.
+pub fn indexable(word: &str) -> Option<String> {
+    let parts: Vec<String> = word
+        .split(' ')
+        .filter(|p| p.chars().count() >= 3)
+        // Quoting keeps punctuation and words like NOT literal.
+        .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" AND "))
+}
+
 /// True when one occurrence of every word can be picked so that they lie within `span` words of each other.
 /// A word may be a phrase or have a hyphen: it then covers several words of the text, and the distance to it is
 /// counted from its nearer end.
@@ -498,6 +544,18 @@ mod tests {
         for text in ["npm i react@19.0.1", "react@19.0.1-rc.1", "git@github:org/repo", "user@host.x", "meet @ 5.pm", "@types.node"] {
             assert!(!contains_email(text), "{text}");
         }
+    }
+
+    #[test]
+    fn finds_a_phrase_across_any_spaces() {
+        for text in ["a quick brown fox", "quick\r\n  brown", "aaa quick\u{a0}brown", "quick fox, quick\nbrown"] {
+            assert!(has_phrase(text, "quick brown"), "{text:?}");
+        }
+        for text in ["quickbrown", "quick, brown", "brown quick", "quick"] {
+            assert!(!has_phrase(text, "quick brown"), "{text:?}");
+        }
+        assert!(has_phrase("aaa b", "aa b"));
+        assert!(has_phrase("éé\néé éé", "éé éé éé"));
     }
 
     #[test]

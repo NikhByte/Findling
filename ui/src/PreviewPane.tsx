@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { bytes, fileName, folderName, fades, shortDate, type Preview } from './api';
 import { Details } from './Details';
 import { Highlight } from './Highlight';
+import { matches as matchesIn } from './matches';
 import { Menu, MenuItem } from './Menu';
 import { PageStrip } from './PageStrip';
 import { useStored } from './stored';
@@ -74,6 +75,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
   // In a text the matches are the marked words themselves, in the order they are read.
   const [marked, setMarked] = useState<HTMLElement[]>([]);
   const wordList = words.join('\n');
+  const spans = useMemo(() => (preview.kind === 'text' ? matchesIn(preview.lines.map((l) => l.text), words) : []), [preview, wordList]);
   useLayoutEffect(() => {
     setMarked(preview.kind === 'text' ? [...(scroller.current?.querySelectorAll('mark') ?? [])] : []);
   }, [preview, wordList]);
@@ -136,7 +138,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
   });
 
   const markFades = fades(preview.marks);
-  const firstLine = preview.lines.find((l) => words.some((w) => l.text.toLowerCase().includes(w)))?.number;
+  const firstLine = preview.lines.find((_, i) => spans[i]?.length)?.number;
 
   return (
     <section className="flex-1 min-w-0 flex flex-col">
@@ -304,11 +306,11 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
           </p>
         ) : (
           <div className="selectable font-mono text-xs leading-6">
-            {preview.lines.map((line) => (
+            {preview.lines.map((line, i) => (
               <div key={line.number} ref={line.number === firstLine ? first : undefined} className="flex gap-3">
                 <span className="w-10 shrink-0 select-none text-right text-(--dim)">{line.number}</span>
                 <span className="whitespace-pre-wrap break-words min-w-0">
-                  <Highlight text={line.text} words={words} />
+                  <Highlight text={line.text} words={words} spans={spans[i]} />
                 </span>
               </div>
             ))}

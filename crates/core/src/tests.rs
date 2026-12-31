@@ -2136,3 +2136,74 @@ fn the_timeline_counts_by_local_month_like_the_date_filter() {
         assert_eq!(names(&index, &format!("date:{month}")).len(), count, "{month}");
     }
 }
+
+/// The names a search in a scope finds, in alphabetical order.
+fn found_in(index: &Index, input: &str, scope: &Scope) -> Vec<String> {
+    let mut names: Vec<String> =
+        index.search_in(input, scope, 50).unwrap().iter().map(|h| h.path.rsplit('/').next().unwrap().to_owned()).collect();
+    names.sort();
+    names
+}
+
+fn counts(index: &Index, input: &str) -> Vec<(String, usize)> {
+    index.word_counts(input, &Scope::default()).unwrap().into_iter().map(|c| (c.word, c.files)).collect()
+}
+
+#[test]
+fn a_phrase_is_found_across_a_line_end_and_several_spaces() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("wrapped.txt"), "intro\nthe quick\r\n  brown fox to\nbe seen\n").unwrap();
+    fs::write(docs.join("spaced.txt"), "a quick  \t brown cow\n").unwrap();
+    fs::write(docs.join("apart.txt"), "quick red then brown, to see or not to really be\nzebra\n").unwrap();
+    refresh(&mut index);
+    let plain = Scope::default();
+    let both = ["spaced.txt", "wrapped.txt"];
+
+    assert_eq!(found_in(&index, "\"quick brown\"", &plain), both);
+    assert_eq!(found_in(&index, "quick brown", &Scope { mode: Mode::Phrase, ..Scope::default() }), both);
+    assert_eq!(found_in(&index, "\"quick brown\" OR zebra", &plain), ["apart.txt", "spaced.txt", "wrapped.txt"]);
+    assert_eq!(found_in(&index, "quick -\"quick brown\"", &plain), ["apart.txt"]);
+    // No word of it is long enough for the search index.
+    assert_eq!(found_in(&index, "\"to be\"", &plain), ["wrapped.txt"]);
+    assert_eq!(found_in(&index, "\"to be\" OR zebra", &plain), ["apart.txt", "wrapped.txt"]);
+    assert_eq!(counts(&index, "\"quick brown\" \"to be\""), [("quick brown".to_owned(), 2), ("to be".to_owned(), 1)]);
+
+    let hits = index.search("\"quick brown\"", 10).unwrap();
+    for hit in &hits {
+        assert_eq!(hit.counts, [("quick brown".to_owned(), 1)]);
+        assert!(hit.snippet.contains("quick brown"), "{}", hit.snippet);
+    }
+    let body = "intro\nthe quick\n  brown fox";
+    assert_eq!(first_line(body, &["quick brown".to_owned()]), Some(1));
+    assert_eq!(first_line(body, &["fox".to_owned()]), Some(2));
+    assert_eq!(first_line(body, &["cow".to_owned()]), None);
+}
+
+#[test]
+fn a_phrase_over_two_lines_of_a_page_marks_both_parts() {
+    let line = |text: &str, y: f32| TextLine { text: text.to_owned(), x0: 0.1, y0: y, x1: 0.9, y1: y + 0.05 };
+    let lines = [line("see the Quick", 0.1), line("brown  fox, quick   brown", 0.2)];
+    let found = marks(&lines, &["quick brown".to_owned(), "fox".to_owned()]);
+    let at: Vec<(usize, f32)> = found.iter().map(|m| (m.term, m.y)).collect();
+    assert_eq!(at, [(0, 0.1), (1, 0.2), (0, 0.2), (0, 0.2)]);
+    assert!(found[0].x > 0.4 && (found[0].x + found[0].w - 0.9).abs() < 0.001, "the end of the first line");
+    assert!((found[2].x - 0.1).abs() < 0.001 && found[2].w < 0.4, "the start of the second");
+    assert!((found[3].x + found[3].w - 0.9).abs() < 0.001, "to the end of the words that are spaced apart");
+}
+
+#[test]
+fn a_phrase_broken_over_lines_still_ranks_as_whole_words() {
+    let (_tmp, docs, mut index) = setup();
+    // More files than are read before putting them in order, all with the phrase inside longer words only.
+    for i in 0..1100 {
+        fs::write(docs.join(format!("{i}.txt")), "superquick brownish").unwrap();
+    }
+    // Long, so that the search index alone would put it last.
+    let text = format!("{}the quick\nbrown fox\n", "filler words here ".repeat(400));
+    fs::write(docs.join("wanted.txt"), text).unwrap();
+    refresh(&mut index);
+    let hits = index.search("\"quick brown\"", 5).unwrap();
+    assert!(hits[0].path.ends_with("wanted.txt"), "{}", hits[0].path);
+    assert_eq!(hits[0].score, Some(100));
+    assert!(hits[1].score.is_some_and(|s| s < 70), "{:?}", hits[1].score);
+}
