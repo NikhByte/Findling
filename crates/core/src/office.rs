@@ -24,10 +24,8 @@ pub fn read(path: &Path) -> Result<String> {
     let mut names: Vec<String> = zip.file_names().filter_map(Result::ok).map(|n| n.into_owned()).collect();
     names.sort_by_key(|n| natural(n));
     let mut out = String::new();
-    let mut part = |zip: &mut ZipArchive<std::fs::File>, name: &str, rules: &Rules| -> Result<()> {
-        let mut xml = String::new();
-        zip.by_name(name)?.take(MAX_PART).read_to_string(&mut xml)?;
-        text_of(&xml, rules, &mut out);
+    let part = |zip: &mut ZipArchive<std::fs::File>, name: &str, rules: &Rules, out: &mut String| -> Result<()> {
+        text_of(&xml_of(zip, name)?, rules, out);
         Ok(())
     };
     match ext.as_str() {
@@ -35,19 +33,31 @@ pub fn read(path: &Path) -> Result<String> {
             for name in names.iter().filter(|n| {
                 n.starts_with("word/") && ["document", "header", "footer", "footnotes", "endnotes"].iter().any(|p| n.starts_with(&format!("word/{p}"))) && n.ends_with(".xml")
             }) {
-                part(&mut zip, name, &Rules { only: Some(&["w:t"]), breaks: &["w:p"], spaces: &["w:tab"], gaps: &[], lines: &["w:br"] })?;
+                part(&mut zip, name, &Rules { only: Some(&["w:t"]), breaks: &["w:p"], spaces: &["w:tab"], gaps: &[], lines: &["w:br"] }, &mut out)?;
             }
         }
         "xlsx" => {
-            for name in names.iter().filter(|n| *n == "xl/sharedStrings.xml" || (n.starts_with("xl/worksheets/") && n.ends_with(".xml"))) {
-                part(&mut zip, name, &Rules { only: Some(&["t"]), breaks: &["si", "row"], spaces: &[], gaps: &["c"], lines: &[] })?;
+            // A cell holds only the number of its text in this list, so the list is read first.
+            let mut strings = Strings::default();
+            if names.iter().any(|n| n == "xl/sharedStrings.xml") {
+                strings.read(&xml_of(&mut zip, "xl/sharedStrings.xml")?);
+            }
+            for name in names.iter().filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml")) {
+                cells_of(&xml_of(&mut zip, name)?, &mut strings, &mut out);
+            }
+            // What no cell points at is still in the file.
+            for i in 0..strings.ends.len() {
+                if !strings.used[i] {
+                    out.push_str(strings.get(i));
+                    out.push('\n');
+                }
             }
         }
         "pptx" => {
             for name in names.iter().filter(|n| {
                 (n.starts_with("ppt/slides/slide") || n.starts_with("ppt/notesSlides/notesSlide")) && n.ends_with(".xml")
             }) {
-                part(&mut zip, name, &Rules { only: Some(&["a:t"]), breaks: &["a:p"], spaces: &[], gaps: &[], lines: &["a:br"] })?;
+                part(&mut zip, name, &Rules { only: Some(&["a:t"]), breaks: &["a:p"], spaces: &[], gaps: &[], lines: &["a:br"] }, &mut out)?;
             }
         }
         "odt" | "ods" | "odp" => {
@@ -55,6 +65,7 @@ pub fn read(path: &Path) -> Result<String> {
                 &mut zip,
                 "content.xml",
                 &Rules { only: None, breaks: &["text:p", "text:h", "table:table-row"], spaces: &["text:s", "text:tab"], gaps: &[], lines: &["text:line-break"] },
+                &mut out,
             )?;
         }
         "epub" => {
@@ -63,6 +74,7 @@ pub fn read(path: &Path) -> Result<String> {
                     &mut zip,
                     name,
                     &Rules { only: None, breaks: &["p", "div", "h1", "h2", "h3", "h4", "li", "tr"], spaces: &[], gaps: &[], lines: &["br"] },
+                    &mut out,
                 )?;
             }
         }
@@ -70,6 +82,97 @@ pub fn read(path: &Path) -> Result<String> {
     }
     out.truncate(floor(&out, MAX_TEXT));
     Ok(out)
+}
+
+fn xml_of(zip: &mut ZipArchive<std::fs::File>, name: &str) -> Result<String> {
+    let mut xml = String::new();
+    zip.by_name(name)?.take(MAX_PART).read_to_string(&mut xml)?;
+    Ok(xml)
+}
+
+/// The texts of a workbook, one after another, and where each ends.
+#[derive(Default)]
+struct Strings {
+    text: String,
+    ends: Vec<usize>,
+    used: Vec<bool>,
+}
+
+impl Strings {
+    fn read(&mut self, xml: &str) {
+        let rules = Rules { only: Some(&["t"]), breaks: &[], spaces: &[], gaps: &[], lines: &[] };
+        // What follows the last one is only the closing of the list.
+        let Some(end) = xml.rfind("</si>") else { return };
+        for item in xml[..end].split("</si>") {
+            let start = self.text.len();
+            text_of(item, &rules, &mut self.text);
+            if self.text.len() > start && self.text.ends_with('\n') {
+                self.text.pop();
+            }
+            self.ends.push(self.text.len());
+            self.used.push(false);
+        }
+    }
+
+    fn get(&self, i: usize) -> &str {
+        &self.text[if i == 0 { 0 } else { self.ends[i - 1] }..self.ends[i]]
+    }
+}
+
+/// One line per row of a sheet, with what each cell shows. Formulas and style numbers are left out.
+fn cells_of(xml: &str, strings: &mut Strings, out: &mut String) {
+    let mut kind = "";
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        let tail = &rest[open..];
+        let Some(close) = tail.find('>') else { break };
+        let tag = &tail[1..close];
+        rest = &tail[close + 1..];
+        let name = tag.split(|c: char| c.is_whitespace()).next().unwrap_or("");
+        let value = &rest[..rest.find('<').unwrap_or(rest.len())];
+        match name.trim_end_matches('/') {
+            "c" => kind = tag.split_once(" t=\"").and_then(|(_, t)| t.split('"').next()).unwrap_or(""),
+            // Text written into the cell itself.
+            "t" if !tag.ends_with('/') => out.push_str(&unescape(value)),
+            "v" if !tag.ends_with('/') => match kind {
+                "s" => {
+                    if let Some(i) = value.trim().parse().ok().filter(|i| *i < strings.ends.len()) {
+                        strings.used[i] = true;
+                        out.push_str(strings.get(i));
+                    }
+                }
+                "str" | "d" => out.push_str(&unescape(value)),
+                // True, false and error marks say nothing to search for.
+                "b" | "e" => {}
+                _ => out.push_str(&number(value.trim())),
+            },
+            "/row" if !out.ends_with('\n') => {
+                // The gap after the last cell.
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+            }
+            "/c" if !out.ends_with(char::is_whitespace) => out.push(' '),
+            _ => {}
+        }
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+/// A number as it was typed, to the 15 digits a spreadsheet keeps: 0.10000000000000001 is 0.1.
+/// Dates are stored as day counts, and stay numbers.
+fn number(raw: &str) -> String {
+    if raw.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return raw.to_owned();
+    }
+    match raw.parse::<f64>() {
+        // Written out in full, very large and very small ones would be long rows of zeros.
+        Ok(x) if x == 0.0 || (1e-9..1e15).contains(&x.abs()) => format!("{x:.14e}").parse::<f64>().map_or_else(|_| raw.to_owned(), |x| x.to_string()),
+        _ => raw.to_owned(),
+    }
 }
 
 /// slide2 before slide10: the name without its digits, then the number they make.

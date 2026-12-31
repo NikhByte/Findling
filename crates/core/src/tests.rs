@@ -495,12 +495,33 @@ fn reads_word_excel_powerpoint_opendocument_and_epub_files() {
 
     // Neighbouring cells stay apart.
     let sheet = index.search("alpha", 5).unwrap();
-    assert!(index.file(sheet[0].id).unwrap().body.contains("Alpha Beta"));
+    assert!(index.file(sheet[0].id).unwrap().body.contains("Alpha 7 Beta"));
 
     // Slides come in order, and the text is what the preview shows.
     let hit = index.search("slide", 5).unwrap();
     let body = index.file(hit[0].id).unwrap().body;
     assert!(body.find("Second").unwrap() < body.find("Tenth").unwrap());
+}
+
+#[test]
+fn reads_the_numbers_in_excel_cells_next_to_their_words() {
+    let (_tmp, docs, mut index) = setup();
+    let xlsx = zip_of(&[
+        ("xl/sharedStrings.xml", "<sst><si><t>Widget</t></si><si><r><t>Gad</t></r><r><t>get</t></r></si><si><t>Unused</t></si></sst>"),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<worksheet><sheetData><row r="1"><c r="A1" t="s" s="17"><v>0</v></c><c r="B1" s="4"><v>48250</v></c><c r="C1"><v>0.10000000000000001</v></c></row>
+               <row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><f>SUM(B1:B1)</f><v>96500</v></c><c r="C2" t="str"><f>CONCAT("x")</f><v>overdue</v></c></row>
+               <row r="3"><c r="A3" t="inlineStr"><is><t>Sprocket</t></is></c><c r="B3" t="b"><v>1</v></c><c r="C3" t="e"><v>#DIV/0!</v></c><c r="D3" s="9"/><c r="E3"><v>1.2500000000000001E3</v></c></row></sheetData></worksheet>"#,
+        ),
+    ]);
+    fs::write(docs.join("stock.xlsx"), xlsx).unwrap();
+    assert_eq!(refresh(&mut index).added, 1);
+    assert_eq!(names(&index, "widget 48250"), ["stock.xlsx"]);
+    let hit = index.search("48250", 5).unwrap();
+    assert_eq!(hit[0].snippet, "Widget 48250 0.1");
+    let body = index.file(hit[0].id).unwrap().body;
+    assert_eq!(body.trim_end(), "Widget 48250 0.1\nGadget 96500 overdue\nSprocket 1250\nUnused");
 }
 
 #[test]
