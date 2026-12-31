@@ -126,8 +126,11 @@ export default function App() {
   const counts = counted.words;
   // Several results picked with Ctrl or Shift for copying, opening or trashing together.
   const [checked, setChecked] = useState<number[]>([]);
-  // Paths of files picked by "select all" that have no card loaded.
-  const [unloaded, setUnloaded] = useState<Map<number, string>>(new Map());
+  // The path of every file that was listed or picked. A number only ever stands for one path, and trashing
+  // sends both, also for a file that has since left the list.
+  const seen = useRef(new Map<number, string>());
+  // Goes up to ask for the results again after something could not be done to one of them.
+  const [again, setAgain] = useState(0);
   const picking = useRef(0);
   const [bulkTrash, setBulkTrash] = useState(false);
   // A large preview over the results, from the Space key.
@@ -207,6 +210,8 @@ export default function App() {
 
   // Search again as the index or the sidebar choice changes.
   const files = overview?.counts.all ?? 0;
+  // Also when files were replaced and there are as many as before.
+  const revision = overview?.files_revision ?? 0;
   useEffect(() => {
     let stale = false;
     const started = performance.now();
@@ -218,6 +223,7 @@ export default function App() {
         setTook(Math.round(performance.now() - started));
         setLoading(false);
         const found = minScore ? all.filter((c) => c.score === null || c.score >= minScore) : all;
+        found.forEach((c) => seen.current.set(c.id, c.path));
         setHidden(all.length - found.length);
         setCards(found);
         setShown(asked);
@@ -236,7 +242,7 @@ export default function App() {
     return () => {
       stale = true;
     };
-  }, [settled, scope, sort, group, mode, partial, minScore, limit, files, lookalikes, report]);
+  }, [settled, scope, sort, group, mode, partial, minScore, limit, files, revision, again, lookalikes, report]);
 
   // When no file has every word, show the files that have some of them instead of an empty list.
   useEffect(() => {
@@ -252,7 +258,7 @@ export default function App() {
     return () => {
       stale = true;
     };
-  }, [settled, scope, files]);
+  }, [settled, scope, files, revision]);
   const dropWord = (word: string) =>
     setQuery(query.replace(/"[^"]*"|\S+/g, (token) => (token.replace(/"/g, '').toLowerCase() === word ? '' : token)).replace(/\s+/g, ' ').trimStart());
   const scored = cards.some((c) => c.score !== null);
@@ -336,19 +342,28 @@ export default function App() {
     invoke('copy_image', { id: preview.id, page: preview.page })
       .then(() => say('Image copied'))
       .catch(report);
+  const trashFile = (id: number, path: string) => invoke('trash_item', { id, path });
+  // The list no longer matched the files, so it is read afresh.
+  const refresh = () => {
+    setAgain((n) => n + 1);
+    reload();
+  };
   const trash = (id: number) => {
-    const path = cards.find((c) => c.id === id)?.path ?? null;
+    const path = seen.current.get(id) ?? '';
     setTrashing(null);
     setViewing(false);
     setLookingNow(false);
-    invoke('trash_item', { id })
+    trashFile(id, path)
       .then(() => {
         setCards((current) => current.filter((c) => c.id !== id));
         setSelected(null);
-        if (path) offerUndo([path]);
+        offerUndo([path]);
         reload();
       })
-      .catch(report);
+      .catch((e) => {
+        report(e);
+        refresh();
+      });
   };
   const offerUndo = (paths: string[]) => {
     setUndo(paths);
@@ -414,7 +429,7 @@ export default function App() {
       .then((all) => {
         if (asked !== picking.current) return;
         const found = at.minScore ? all.filter((c) => c.score === null || c.score >= at.minScore) : all;
-        setUnloaded(new Map(found.map((c) => [c.id, c.path])));
+        found.forEach((c) => seen.current.set(c.id, c.path));
         setChecked(found.map((c) => c.id));
       })
       .catch(report);
@@ -431,23 +446,19 @@ export default function App() {
     setChecked([]);
     setBulkTrash(false);
   };
-  const checkedPaths = () => {
-    const known = new Map([...unloaded, ...cards.map((c) => [c.id, c.path] as const)]);
-    return checked.flatMap((id) => known.get(id) ?? []);
-  };
+  const checkedPaths = () => checked.flatMap((id) => seen.current.get(id) ?? []);
   // Trashes the checked files one by one, and keeps going if one cannot be moved.
   const trashChecked = async () => {
     const ids = checked;
     setBulkTrash(false);
     const done: string[] = [];
     const gone = new Set<number>();
-    const known = new Map([...unloaded, ...cards.map((c) => [c.id, c.path] as const)]);
     for (const id of ids) {
-      const path = known.get(id);
+      const path = seen.current.get(id) ?? '';
       try {
-        await invoke('trash_item', { id });
+        await trashFile(id, path);
         gone.add(id);
-        if (path) done.push(path);
+        done.push(path);
       } catch (e) {
         report(e);
       }
@@ -456,7 +467,8 @@ export default function App() {
     setChecked([]);
     setSelected(null);
     if (done.length) offerUndo(done);
-    reload();
+    if (gone.size < ids.length) refresh();
+    else reload();
   };
   // Opening thousands of windows would freeze the desktop.
   const openChecked = () => (checked.length > 20 ? say('Open works for up to 20 files at a time.') : checked.forEach((id) => open(id, false)));
@@ -1098,7 +1110,7 @@ export default function App() {
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center" role="dialog" aria-label="Move to trash">
           <div className="bg-(--panel) border border-(--line) rounded-xl p-5 max-w-sm text-sm space-y-3">
             <p className="font-semibold">Move this file to the trash?</p>
-            <p className="text-xs text-(--dim) break-all">{tilde(cards.find((c) => c.id === trashing)?.path ?? '')}</p>
+            <p className="text-xs text-(--dim) break-all">{tilde(seen.current.get(trashing) ?? '')}</p>
             <div className="flex justify-end gap-2">
               <button className="button" onClick={() => setTrashing(null)}>Cancel</button>
               <button className="button primary" onClick={() => trash(trashing)}>Move to trash</button>
@@ -1120,7 +1132,7 @@ export default function App() {
             const paths: string[] = [];
             for (const file of files) {
               try {
-                await invoke('trash_item', { id: file.id });
+                await trashFile(file.id, file.path);
                 gone.push(file.id);
                 paths.push(file.path);
               } catch (e) {
@@ -1128,6 +1140,7 @@ export default function App() {
               }
             }
             if (paths.length) offerUndo(paths);
+            if (gone.length < files.length) refresh();
             return gone;
           }}
         />

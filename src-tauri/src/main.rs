@@ -5,6 +5,7 @@ mod indexer;
 mod platform;
 #[cfg(target_os = "linux")]
 mod provider;
+mod trashing;
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -330,6 +331,8 @@ struct Overview {
     folders: Vec<Folder>,
     excluded: Vec<String>,
     counts: Counts,
+    /// Changes when files are added, changed or removed, so the results are asked for again.
+    files_revision: i64,
     suggestions: Vec<String>,
     saved: Vec<String>,
     settings: HashMap<String, String>,
@@ -412,6 +415,7 @@ async fn overview(indexer: State<'_, Indexer>, folders: State<'_, FolderList>) -
         folders: folders.get()?,
         excluded: index.excluded().map_err(fail)?,
         counts: index.counts().map_err(fail)?,
+        files_revision: index.revision().map_err(fail)?,
         saved: index.saved().map_err(fail)?,
         roots,
         suggestions,
@@ -574,18 +578,8 @@ async fn crop(id: i64, terms: Vec<String>) -> Reply<Crop> {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[tauri::command]
 async fn undo_trash(paths: Vec<String>, indexer: State<'_, Indexer>) -> Reply<Vec<String>> {
-    use trash::os_limited::{list, restore_all};
-    // The newest of each path, as the same file may have been trashed before.
-    let mut newest = HashMap::new();
-    for item in list().map_err(fail)? {
-        let path = item.original_path().to_string_lossy().into_owned();
-        if newest.get(&path).is_none_or(|kept: &trash::TrashItem| kept.time_deleted <= item.time_deleted) {
-            newest.insert(path, item);
-        }
-    }
     let count = paths.len();
-    // One at a time, so a file that cannot go back does not hold up the others.
-    let left: Vec<String> = paths.into_iter().filter(|p| newest.remove(p).is_none_or(|item| restore_all([item]).is_err())).collect();
+    let left = trashing::restore(paths)?;
     if left.len() < count {
         // They left the index when they were trashed, so they have to be read again to show up in the results.
         indexer.rescan();
@@ -635,13 +629,10 @@ fn read_picture(path: &Path) -> Reply<image::DynamicImage> {
         .map_err(|_| "Findling could not read this picture. It may be damaged, or still being saved.".to_owned())
 }
 
-/// Moves an indexed file to the desktop's trash, from where it can be restored.
+/// Moves an indexed file to the desktop's trash, from where it can be restored. `path` is what the window showed.
 #[tauri::command]
-async fn trash_item(id: i64) -> Reply<()> {
-    let mut index = open_index()?;
-    let file = index.file(id).map_err(fail)?;
-    trash::delete(&file.path).map_err(fail)?;
-    index.forget(id).map_err(fail)
+async fn trash_item(id: i64, path: String) -> Reply<()> {
+    trashing::trash_shown(&mut open_index()?, id, &path)
 }
 
 #[tauri::command]

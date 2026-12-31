@@ -59,6 +59,8 @@ export interface Overview {
   folders: Folder[];
   excluded: string[];
   counts: { all: number; image: number; pdf: number; text: number; failed: number; slow: number };
+  /** Changes when files are added, changed or removed. */
+  files_revision: number;
   suggestions: string[];
   saved: string[];
   settings: { theme?: string; view?: string; paused?: string; close_to_tray?: string; group?: string; include_code?: string; speed?: string; meaning?: string; pause_on_battery?: string; pictures?: string; photos?: string };

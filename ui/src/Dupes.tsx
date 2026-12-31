@@ -98,7 +98,12 @@ export function Dupes({ onClose, trash }: Props) {
       const gone = new Set(await trash(files));
       setGroups((now) => (now ?? []).map((g) => ({ ...g, files: g.files.filter((f) => !gone.has(f.id)) })).filter((g) => g.files.length > 1));
       setPicked((now) => new Set([...now].filter((id) => !gone.has(id))));
-      if (gone.size < files.length) setProblem(`${files.length - gone.size} ${files.length - gone.size === 1 ? 'file' : 'files'} could not be moved to the trash.`);
+      if (gone.size < files.length) {
+        setProblem(`${files.length - gone.size} ${files.length - gone.size === 1 ? 'file' : 'files'} could not be moved to the trash. The list has been read again.`);
+        // Something changed since it was made, so it is made afresh with nothing selected.
+        setPicked(new Set());
+        setGroups(await invoke<Group[]>('duplicates'));
+      }
     } catch (e) {
       setProblem(String(e));
     }

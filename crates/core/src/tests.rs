@@ -1804,3 +1804,99 @@ fn merged_percentages_never_rise_and_pictures_do_not_push_text_down() {
     let order = |texts: i64| fuse(vec![(0..texts).map(|i| hit(i, 80)).collect(), pictures()]).iter().map(|h| h.id).take(150).collect::<Vec<_>>();
     assert_eq!(order(150), order(600));
 }
+
+fn id_of(index: &Index, name: &str) -> i64 {
+    index.search("", 50).unwrap().iter().find(|h| h.path.ends_with(name)).unwrap().id
+}
+
+/// A window can still hold the number of a file that is gone, so no other file may get it.
+#[test]
+fn a_file_number_is_never_given_to_another_file() {
+    let (tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "first").unwrap();
+    refresh(&mut index);
+    fs::write(docs.join("b.txt"), "second").unwrap();
+    refresh(&mut index);
+    let b = id_of(&index, "b.txt");
+
+    // The newest file is replaced by another one, and nothing but the index itself is kept.
+    fs::remove_file(docs.join("b.txt")).unwrap();
+    drop(index);
+    let mut index = Index::open(&tmp.path().join("db/index.db")).unwrap();
+    refresh(&mut index);
+    fs::write(docs.join("c.txt"), "third").unwrap();
+    refresh(&mut index);
+    let c = id_of(&index, "c.txt");
+    assert!(c > b, "{c} was given out again after {b}");
+    assert!(index.file(b).is_err());
+
+    // A changed file keeps its number.
+    fs::write(docs.join("c.txt"), "third, written again and longer").unwrap();
+    refresh(&mut index);
+    assert_eq!(id_of(&index, "c.txt"), c);
+
+    // Emptying and tidying the index does not start the numbers again.
+    index.clear().unwrap();
+    index.shrink(true, None).unwrap();
+    refresh(&mut index);
+    assert!(id_of(&index, "a.txt") > c && id_of(&index, "c.txt") > c);
+}
+
+/// An index from before the highest number was kept, emptied or cleaned as the very first thing.
+#[test]
+fn an_older_index_does_not_give_numbers_out_again() {
+    for emptied in [true, false] {
+        let (_tmp, docs, mut index) = setup();
+        fs::write(docs.join("a.txt"), "first").unwrap();
+        refresh(&mut index);
+        let a = id_of(&index, "a.txt");
+        index.db.execute("DELETE FROM settings WHERE key = 'last_file_id'", []).unwrap();
+        if emptied {
+            index.clear().unwrap();
+        } else {
+            index.forget(a).unwrap();
+        }
+        refresh(&mut index);
+        assert!(id_of(&index, "a.txt") > a, "emptied: {emptied}");
+    }
+}
+
+#[test]
+fn two_connections_do_not_give_out_the_same_number() {
+    let (tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "first").unwrap();
+    refresh(&mut index);
+    let a = id_of(&index, "a.txt");
+    let mut other = Index::open(&tmp.path().join("db/index.db")).unwrap();
+    other.forget(a).unwrap();
+    fs::remove_file(docs.join("a.txt")).unwrap();
+    fs::write(docs.join("b.txt"), "second").unwrap();
+    refresh(&mut index);
+    assert!(id_of(&index, "b.txt") > a);
+}
+
+#[test]
+fn replaced_files_are_noticed_when_the_total_stays_the_same() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "first").unwrap();
+    refresh(&mut index);
+    let mut last = index.revision().unwrap();
+    let mut changed = |index: &Index| std::mem::replace(&mut last, index.revision().unwrap()) != index.revision().unwrap();
+
+    refresh(&mut index);
+    assert!(!changed(&index), "nothing happened");
+    fs::remove_file(docs.join("a.txt")).unwrap();
+    fs::write(docs.join("b.txt"), "second").unwrap();
+    refresh(&mut index);
+    assert_eq!(index.count().unwrap(), 1);
+    assert!(changed(&index), "replaced");
+    fs::write(docs.join("b.txt"), "second, longer").unwrap();
+    refresh(&mut index);
+    assert!(changed(&index), "written again");
+    // Reading everything again with the same outcome shows nothing new.
+    index.reread_all().unwrap();
+    refresh(&mut index);
+    assert!(!changed(&index), "read again");
+    index.clear().unwrap();
+    assert!(changed(&index), "emptied");
+}

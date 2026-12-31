@@ -159,6 +159,23 @@ fn count_removed(db: &Connection, texts: usize) -> Result<()> {
     Ok(())
 }
 
+/// The highest file number ever used. A number is never given to another file, as a window or a question
+/// still on screen may hold the one of a file that is gone. Call it inside a write, before rows are removed.
+fn keep_highest_id(db: &Connection) -> Result<i64> {
+    let sql = "INSERT INTO settings (key, value) SELECT 'last_file_id', ifnull(max(id), 0) FROM files WHERE true
+               ON CONFLICT(key) DO UPDATE SET value = max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))
+               RETURNING CAST(value AS INTEGER)";
+    Ok(db.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
+}
+
+/// Counts changes to the list of files, so an open window knows when to ask again.
+fn count_change(db: &Connection) -> Result<()> {
+    let sql = "INSERT INTO settings (key, value) VALUES ('files_revision', '1')
+               ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1";
+    db.prepare_cached(sql)?.execute([])?;
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
     pub added: usize,
@@ -1117,6 +1134,15 @@ impl Index {
             let old_body: Option<String> = tx.query_row("SELECT body FROM texts WHERE rowid = ?1", [id], |r| r.get(0)).optional()?;
             if old_body.as_deref() == Some(body.as_str()) {
                 // Read again with the same outcome: the search index needs no change, and so does not grow.
+                // "Read everything again" (mtime -1) changes nothing to see either, so it is not counted.
+                let same: bool = tx.query_row(
+                    "SELECT mtime = -1 AND size = ?2 AND failed = ?3 AND hash IS ?4 AND partial = ?5 FROM files WHERE id = ?1",
+                    params![id, item.size, failed, hash, item.partial],
+                    |r| r.get(0),
+                )?;
+                if !same {
+                    count_change(&tx)?;
+                }
                 tx.execute(
                     "UPDATE files SET path = ?2, kind = ?3, mtime = ?4, size = ?5, failed = ?6, pages = ?7, thumb = ?8, hash = ?9,
                      partial = ?10 WHERE id = ?1",
@@ -1129,15 +1155,23 @@ impl Index {
             tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
             count_removed(&tx, 1)?;
         }
-        // An updated file keeps its id, so an open window still points at it.
+        // An updated file keeps its id, so an open window still points at it. A new one gets a number never used.
+        let number = match item.old {
+            Some(id) => id,
+            None => {
+                let next = keep_highest_id(&tx)? + 1;
+                tx.execute("UPDATE settings SET value = ?1 WHERE key = 'last_file_id'", [next])?;
+                next
+            }
+        };
         tx.execute(
             "INSERT INTO files (id, path, kind, mtime, size, failed, pages, thumb, hash, partial)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![item.old, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash, item.partial],
+            params![number, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash, item.partial],
         )?;
-        let id = tx.last_insert_rowid();
-        tx.execute("INSERT INTO texts (rowid, body) VALUES (?1, ?2)", params![id, body])?;
+        tx.execute("INSERT INTO texts (rowid, body) VALUES (?1, ?2)", params![number, body])?;
         add_words(&tx, &data.body)?;
+        count_change(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -1180,13 +1214,15 @@ impl Index {
     fn delete(&mut self, ids: &[i64]) -> Result<()> {
         for ids in ids.chunks(500) {
             let tx = self.db.transaction()?;
+            keep_highest_id(&tx)?;
             for id in ids {
                 tx.prepare_cached("DELETE FROM texts WHERE rowid = ?1")?.execute([id])?;
                 tx.prepare_cached("DELETE FROM files WHERE id = ?1")?.execute([id])?;
-                // A later file can get the same number, and must not inherit what this picture showed.
+                // What the picture showed goes with it.
                 tx.prepare_cached("DELETE FROM image_vecs WHERE id = ?1")?.execute([id])?;
             }
             count_removed(&tx, ids.len())?;
+            count_change(&tx)?;
             tx.commit()?;
         }
         Ok(())
@@ -1616,6 +1652,11 @@ impl Index {
             found.extend(statement.query_row([id], |r| r.get::<_, String>(0)).optional()?.map(PathBuf::from));
         }
         Ok(found)
+    }
+
+    /// Differs once a file was added, changed or removed, also when there are as many as before.
+    pub fn revision(&self) -> Result<i64> {
+        Ok(self.setting("files_revision")?.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
 
     /// A number that differs once anything was saved to the index through another connection than this one.
