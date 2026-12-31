@@ -281,6 +281,8 @@ fn extract_pdf(path: &Path, read: Option<impl Fn(RgbImage) -> Result<Vec<TextLin
     let mut thumb = None;
     // How much of each page its pictures fill. Asked once, and only if some page has a little text.
     let mut pictures: Option<Vec<f32>> = None;
+    // A page that cannot be drawn or recognised loses only itself.
+    let mut lost = false;
     // The typed text of every page is known now, long before the scanned ones are recognised.
     hand_over(|h| h.so_far = Some(Extracted { pages: pages.clone(), ..Extracted::default() }));
     for (i, lines) in pages.iter_mut().enumerate() {
@@ -288,7 +290,8 @@ fn extract_pdf(path: &Path, read: Option<impl Fn(RgbImage) -> Result<Vec<TextLin
             bail!("reading took too long");
         }
         if i == 0 {
-            thumb = Some(thumbnail(&DynamicImage::ImageRgb8(render_page(path, 1, 40)?.to_rgb8()))?);
+            thumb = render_page(path, 1, 40).and_then(|page| thumbnail(&DynamicImage::ImageRgb8(page.to_rgb8()))).ok();
+            lost |= thumb.is_none();
             hand_over(|h| {
                 if let Some(so_far) = &mut h.so_far {
                     so_far.thumb.clone_from(&thumb);
@@ -303,7 +306,10 @@ fn extract_pdf(path: &Path, read: Option<impl Fn(RgbImage) -> Result<Vec<TextLin
             hand_over(|h| h.unread_scan = true);
             continue;
         };
-        let found = read(render_page(path, i + 1, 150)?.to_rgb8())?;
+        let found = render_page(path, i + 1, 150).and_then(|page| read(page.to_rgb8())).unwrap_or_else(|_| {
+            lost = true;
+            Vec::new()
+        });
         if !found.is_empty() {
             if scanned {
                 *lines = found;
@@ -317,7 +323,11 @@ fn extract_pdf(path: &Path, read: Option<impl Fn(RgbImage) -> Result<Vec<TextLin
             });
         }
     }
-    Ok(Extracted { body: join(&pages), pages, thumb })
+    let body = join(&pages);
+    if lost && body.trim().is_empty() {
+        bail!("cannot read PDF: no page of it can be read");
+    }
+    Ok(Extracted { body, pages, thumb })
 }
 
 /// Little enough text that the page may still be mostly a picture of text.

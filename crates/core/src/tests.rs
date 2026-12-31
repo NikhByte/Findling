@@ -1149,6 +1149,59 @@ fn a_scan_stored_without_the_models_is_read_once_they_are_there() {
     assert_eq!(read(&mut index).unchanged, 2);
 }
 
+/// A PDF with these pages. None is a page that is missing from the file, so it cannot be drawn.
+fn pdf_with_gaps(pages: &[Option<&str>]) -> Vec<u8> {
+    let font = 3;
+    let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 4 + i * 2)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+    ];
+    for (i, page) in pages.iter().enumerate() {
+        let stream = format!("BT /F1 24 Tf 72 700 Td ({}) Tj ET", page.unwrap_or_default());
+        objects.push(match page {
+            Some(_) => format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R /Resources << /Font << /F1 {font} 0 R >> >> >>", 5 + i * 2),
+            None => "null".to_owned(),
+        });
+        objects.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+    }
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1).bytes());
+    pdf
+}
+
+#[test]
+fn a_page_that_cannot_be_drawn_loses_only_itself() {
+    let (_tmp, docs, mut index) = setup();
+    let typed = "A typed page about gooseberry jam and how to keep it";
+    fs::write(docs.join("first.pdf"), pdf_with_gaps(&[None, Some(typed)])).unwrap();
+    fs::write(docs.join("nothing.pdf"), pdf_with_gaps(&[None, None])).unwrap();
+    let report = refresh(&mut index);
+    assert_eq!((report.added, report.failed), (1, 1));
+    assert_eq!(names(&index, "gooseberry"), ["first.pdf"]);
+
+    let Ok(engine) = ocr::models_dir().and_then(|dir| Ocr::load(&dir)) else {
+        eprintln!("skipped: the text recognition models are not here");
+        return;
+    };
+    // Too little text to count as typed, so both pages go to text recognition.
+    fs::write(docs.join("second.pdf"), pdf_with_gaps(&[Some("gooseberry"), None])).unwrap();
+    let report = index.refresh(Some(&Arc::new(engine)), &mut |_, _, _, _| true).unwrap();
+    assert_eq!(report.added, 1);
+    assert_eq!(names(&index, "gooseberry"), ["first.pdf", "second.pdf"]);
+}
+
 fn number(index: &Index, sql: &str) -> i64 {
     index.db.query_row(sql, [], |r| r.get(0)).unwrap()
 }
