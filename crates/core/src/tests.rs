@@ -891,6 +891,18 @@ fn a_file_too_large_to_read_is_found_by_its_name_until_it_shrinks() {
 }
 
 #[test]
+fn a_file_that_grew_past_the_size_limit_loses_its_old_text() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("server.log"), "gooseberry").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "gooseberry"), ["server.log"]);
+    fs::OpenOptions::new().write(true).open(docs.join("server.log")).unwrap().set_len(Kind::Text.max_bytes() + 1).unwrap();
+    assert_eq!(refresh(&mut index).updated, 1);
+    assert!(names(&index, "gooseberry").is_empty());
+    assert_eq!(names(&index, "server"), ["server.log"]);
+}
+
+#[test]
 fn an_index_without_the_partial_column_gets_it_in_place() {
     let (tmp, docs, mut index) = setup();
     fs::write(docs.join("a.txt"), "gooseberry").unwrap();
