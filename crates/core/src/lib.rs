@@ -372,7 +372,7 @@ pub const READ_LIMIT: Duration = Duration::from_secs(60);
 /// until the file changes, with what was read of it in time).
 const FAILED_READ: i64 = 1;
 const FAILED_SLOW: i64 = 2;
-/// Marks in the `partial` column; 0 is a file read as usual. A picture stored without its text, and a file
+/// Marks in the `partial` column; 0 is a file read as usual. A picture or scanned PDF stored without its text, and a file
 /// that is too large and stored by its name only.
 const PICTURE_ONLY: i64 = 1;
 const NAME_ONLY: i64 = 2;
@@ -408,13 +408,13 @@ fn run_within<T: Send + 'static>(
     }
 }
 
-/// Reads one file within `limit` and says how it went, as the `failed` column has it. Of a file that is too slow,
-/// what was read so far is kept.
+/// Reads one file within `limit` and says how it went, as the `failed` column has it, and whether a scanned page
+/// was left for text recognition. Of a file that is too slow, what was read so far is kept.
 fn read_within(
     limit: Duration,
     late: &mut Vec<JoinHandle<()>>,
     work: impl FnOnce() -> Result<extract::Extracted> + Send + 'static,
-) -> (extract::Extracted, i64) {
+) -> (extract::Extracted, i64, bool) {
     let place = Arc::new(Mutex::new(extract::Handover::default()));
     let theirs = place.clone();
     let outcome = run_within(limit, late, move |cancel| {
@@ -422,10 +422,11 @@ fn read_within(
         extract::hand_over_to(theirs);
         work()
     });
+    let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
     match outcome {
-        Some(Ok(Ok(data))) => (data, 0),
-        None => (place.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default(), FAILED_SLOW),
-        _ => (extract::Extracted::default(), FAILED_READ),
+        Some(Ok(Ok(data))) => (data, 0, place.unread_scan),
+        None => (place.take().unwrap_or_default(), FAILED_SLOW, false),
+        _ => (extract::Extracted::default(), FAILED_READ, false),
     }
 }
 
@@ -1067,7 +1068,7 @@ impl Index {
                         // Reading happens on its own thread, so a file that never ends can be walked away from.
                         wait_for_late(&mut late, Duration::from_secs(30));
                         let (path, kind, partial, engine) = (item.path.clone(), item.kind, item.partial, ocr.cloned());
-                        let (data, failed) = read_within(self.read_limit, &mut late, move || {
+                        let (data, failed, unread_scan) = read_within(self.read_limit, &mut late, move || {
                             if partial == PICTURE_ONLY {
                                 extract::picture(Path::new(&path))
                             } else {
@@ -1076,6 +1077,10 @@ impl Index {
                         });
                         if failed == FAILED_SLOW {
                             report.slow += 1;
+                        }
+                        // Read again once the text recognition models are there.
+                        if unread_scan {
+                            item.partial = PICTURE_ONLY;
                         }
                         (data, failed)
                     }

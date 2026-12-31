@@ -1105,7 +1105,7 @@ fn a_file_that_is_too_slow_keeps_what_was_read_of_it() {
     let path = docs.join("scan.pdf");
     fs::write(&path, tiny_pdf("x")).unwrap();
     let mut late = Vec::new();
-    let (data, failed) = read_within(Duration::from_millis(300), &mut late, || {
+    let (data, failed, _) = read_within(Duration::from_millis(300), &mut late, || {
         let line = TextLine { text: "gooseberry".into(), x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.2 };
         extract::hand_over(|h| h.so_far = Some(extract::Extracted { pages: vec![vec![], vec![line]], ..Default::default() }));
         while !ocr::cancelled() {
@@ -1124,6 +1124,29 @@ fn a_file_that_is_too_slow_keeps_what_was_read_of_it() {
     assert_eq!((index.counts().unwrap().slow, index.slow_count().unwrap()), (1, 1));
     index.retry_failed().unwrap();
     assert_eq!(refresh(&mut index).unchanged, 1);
+}
+
+#[test]
+fn a_scan_stored_without_the_models_is_read_once_they_are_there() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("scan.pdf"), tiny_pdf("")).unwrap();
+    fs::write(docs.join("typed.pdf"), tiny_pdf("A typed page with plenty of words on it, so no scan")).unwrap();
+    assert_eq!(refresh(&mut index).added, 2);
+    let waiting = "SELECT count(*) FROM files WHERE partial = 1 AND failed = 0";
+    assert_eq!(number(&index, waiting), 1, "only the scan waits");
+    assert_eq!(refresh(&mut index).unchanged, 2, "nothing to do while the models are missing");
+
+    let Ok(engine) = ocr::models_dir().and_then(|dir| Ocr::load(&dir)) else {
+        eprintln!("skipped: the text recognition models are not here");
+        return;
+    };
+    let engine = Arc::new(engine);
+    let read = |index: &mut Index| index.refresh(Some(&engine), &mut |_, _, _, _| true).unwrap();
+    let report = read(&mut index);
+    assert_eq!((report.updated, report.unchanged), (1, 1));
+    // The page is blank: it has been looked at, and is not looked at again.
+    assert_eq!(number(&index, waiting), 0);
+    assert_eq!(read(&mut index).unchanged, 2);
 }
 
 fn number(index: &Index, sql: &str) -> i64 {

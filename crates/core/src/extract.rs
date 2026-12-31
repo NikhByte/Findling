@@ -121,6 +121,8 @@ pub struct Extracted {
 pub struct Handover {
     /// The pages as far as they are read, and the small picture. The text is put together when it is taken.
     pub so_far: Option<Extracted>,
+    /// A scanned page was left unread, because text recognition is not there.
+    pub unread_scan: bool,
 }
 
 impl Handover {
@@ -297,7 +299,10 @@ fn extract_pdf(path: &Path, read: Option<impl Fn(RgbImage) -> Result<Vec<TextLin
         if !scanned && !(little_text(lines) && pictures.get_or_insert_with(|| picture_cover(path, &sizes))[i] >= PICTURE_COVER) {
             continue;
         }
-        let Some(read) = &read else { continue };
+        let Some(read) = &read else {
+            hand_over(|h| h.unread_scan = true);
+            continue;
+        };
         let found = read(render_page(path, i + 1, 150)?.to_rgb8())?;
         if !found.is_empty() {
             if scanned {
