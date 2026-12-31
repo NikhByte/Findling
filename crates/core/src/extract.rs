@@ -14,7 +14,7 @@ use crate::ocr::Ocr;
 const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "text", "log", "csv", "html", "htm", "json", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css", "py", "rs", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp", "cs", "rb", "php", "swift", "sh", "bash", "sql", "jsx", "tsx", "vue", "lua", "pl", "r", "scala", "dart", "gradle", "cfg", "conf", "env", "eml"];
 /// Text-like files that are mostly code or data, left out unless the user asks for them.
 pub const CODE_EXTENSIONS: &[&str] = &["json", "html", "htm", "xml", "yml", "yaml", "toml", "ini", "js", "ts", "css", "py", "rs", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp", "cs", "rb", "php", "swift", "sh", "bash", "sql", "jsx", "tsx", "vue", "lua", "pl", "r", "scala", "dart", "gradle", "cfg", "conf", "env"];
-/// A folder holding one of these is a software project.
+/// A folder holding one of these may be a software project; `folders` looks at what else is in it.
 pub const PROJECT_MARKERS: &[&str] = &[
     ".git", "package.json", "Cargo.toml", "pyproject.toml", "go.mod", "pom.xml", "composer.json", "Gemfile",
     "requirements.txt", "build.gradle", "CMakeLists.txt",
@@ -50,10 +50,6 @@ pub fn looks_like_screenshot(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     SCREENSHOT_NAMES.iter().any(|n| name.contains(n)) || MADE_BY_SOFTWARE.contains(&ext.as_str())
-}
-
-pub fn is_project(dir: &Path) -> bool {
-    PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
 }
 
 impl Kind {

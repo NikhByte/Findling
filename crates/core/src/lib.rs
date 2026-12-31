@@ -1,6 +1,7 @@
 //! Findling's index: watch chosen folders, store their text in SQLite, search it.
 
 pub mod extract;
+mod folders;
 pub mod info;
 pub mod library;
 pub mod mail;
@@ -23,7 +24,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
-use walkdir::{DirEntry, WalkDir};
+use walkdir::DirEntry;
 
 pub use extract::{Kind, TextLine};
 use clip::Clip;
@@ -393,6 +394,7 @@ impl Index {
              {TEXTS};
              CREATE TABLE IF NOT EXISTS saved (query TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS excluded (path TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS included (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS vocab (word TEXT PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS word_vecs (word TEXT PRIMARY KEY, vec BLOB NOT NULL) WITHOUT ROWID;
@@ -823,31 +825,21 @@ impl Index {
         let mut visited: HashSet<String> = HashSet::new();
         let include_code = self.setting("include_code")?.as_deref() == Some("true");
         let all_pictures = self.setting("photos")?.as_deref() == Some("all");
-        let skipped_projects = std::cell::Cell::new(0);
+        let mut rules = folders::Rules::new(&roots, excluded, self.included_projects()?, include_code);
         for root in &roots {
-            let walk = WalkDir::new(root).into_iter().filter_entry(|e| {
-                if e.depth() > 0 && !include_code && e.file_type().is_dir() && extract::is_project(e.path()) {
-                    skipped_projects.set(skipped_projects.get() + 1);
-                    return false;
-                }
-                (e.depth() == 0 || !is_skipped(e)) && !excluded.iter().any(|x| e.path().starts_with(x))
-            });
-            for entry in walk.filter_map(Result::ok) {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if !include_code && extract::is_code(entry.path()) {
+            for file in rules.files(root) {
+                if !include_code && extract::is_code(&file) {
                     report.skipped_code += 1;
                     continue;
                 }
                 // Paths are stored as text; a name that is not UTF-8 cannot round-trip.
-                let (Some(kind), Some(path)) = (Kind::of(entry.path()), entry.path().to_str()) else {
+                let (Some(kind), Some(path)) = (Kind::of(&file), file.to_str()) else {
                     continue;
                 };
                 if !visited.insert(path.to_owned()) {
                     continue;
                 }
-                let Ok(meta) = entry.metadata() else { continue };
+                let Ok(meta) = std::fs::metadata(&file) else { continue };
                 let mtime = meta
                     .modified()
                     .ok()
@@ -858,11 +850,11 @@ impl Index {
                 let unchanged = matches!(old, Some((_, m, s)) if m == mtime && s == size);
                 let old = old.map(|o| o.0);
                 let was = old.and_then(|id| short.get(&id).copied());
-                let too_large = meta.len() > kind.limit_for(entry.path());
+                let too_large = meta.len() > kind.limit_for(&file);
                 // Camera photos have their text read only when asked for. One already read keeps being kept up to date.
                 let wanted = kind != Kind::Image
                     || all_pictures
-                    || extract::looks_like_screenshot(entry.path())
+                    || extract::looks_like_screenshot(&file)
                     || (old.is_some() && was.is_none());
                 if !too_large && !wanted {
                     report.skipped_photos += 1;
@@ -888,14 +880,8 @@ impl Index {
             }
         }
 
-        report.skipped_projects = skipped_projects.get();
-        let mut project_dirs: HashMap<PathBuf, bool> = HashMap::new();
-        let mut in_project = |file: &Path| -> bool {
-            let Some(root) = roots.iter().find(|r| file.starts_with(r)) else { return false };
-            file.ancestors().skip(1).take_while(|d| *d != Path::new(root) && d.starts_with(root)).any(|d| {
-                *project_dirs.entry(d.to_path_buf()).or_insert_with(|| extract::is_project(d))
-            })
-        };
+        report.skipped_projects = rules.skipped.len();
+        self.set_skipped_projects(&rules.skipped.iter().cloned().collect::<Vec<_>>())?;
 
         let mut skipped_dirs: HashMap<PathBuf, bool> = HashMap::new();
         let mut in_skipped_dir = |file: &Path| -> bool {
@@ -916,7 +902,9 @@ impl Index {
             let kept_for_later = absent.iter().any(|r| file.starts_with(r));
             let orphan = !roots.iter().any(|r| file.starts_with(r));
             // What the rules now leave out is forgotten too; the files stay on disk.
-            let ruled_out = (!include_code && (extract::is_code(file) || in_project(file))) || in_skipped_dir(file);
+            let ruled_out = (!include_code && (extract::is_code(file) || rules.in_project(file)))
+                || in_skipped_dir(file)
+                || rules.through_link(file);
             if !kept_for_later && (orphan || ruled_out || matches!(file.try_exists(), Ok(false))) {
                 gone.push(*id);
             }
