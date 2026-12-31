@@ -10,7 +10,8 @@ const SHOWN: &[&str] = &["from", "to", "cc", "subject", "date"];
 const MAX_DEPTH: usize = 6;
 
 pub fn read(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
+    // One letter per byte until the charset of each piece is known. All that shapes a message is plain ASCII.
+    let text: String = raw.iter().map(|&b| b as char).collect();
     let (head, body) = split(&text);
     let headers = headers(head);
     let mut out = String::new();
@@ -45,10 +46,10 @@ fn headers(head: &str) -> Vec<(String, String)> {
         if line.starts_with([' ', '\t']) {
             if let Some((_, value)) = out.last_mut() {
                 value.push(' ');
-                value.push_str(line.trim());
+                value.push_str(trim(line));
             }
         } else if let Some((name, value)) = line.split_once(':') {
-            out.push((name.trim().to_lowercase(), value.trim().to_owned()));
+            out.push((trim(name).to_lowercase(), trim(value).to_owned()));
         }
     }
     out
@@ -56,6 +57,52 @@ fn headers(head: &str) -> Vec<(String, String)> {
 
 fn get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+}
+
+/// Trims plain spaces only: the second byte of an accented letter can look like another kind of space.
+fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
+/// Back to the bytes of a piece of the message.
+fn bytes(text: &str) -> Vec<u8> {
+    text.chars().map(|c| c as u8).collect()
+}
+
+/// Bytes read as their charset says. Without one, as UTF-8, or as Windows letters when they are not that.
+fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
+    let name = charset.unwrap_or_default().to_ascii_lowercase();
+    // A language can follow the name, as in `utf-8*en`.
+    let latin9 = match name.split('*').next().unwrap_or_default() {
+        "iso-8859-1" | "iso_8859-1" | "latin1" | "windows-1252" | "cp1252" => false,
+        "iso-8859-15" | "iso_8859-15" | "latin9" | "latin-9" => true,
+        "" | "us-ascii" => match String::from_utf8(bytes) {
+            Ok(text) => return text,
+            Err(e) => return e.into_bytes().into_iter().map(|b| latin(b, false)).collect(),
+        },
+        _ => return String::from_utf8_lossy(&bytes).into_owned(),
+    };
+    bytes.into_iter().map(|b| latin(b, latin9)).collect()
+}
+
+/// One byte of Windows-1252, which holds all of ISO-8859-1, or of ISO-8859-15.
+fn latin(byte: u8, latin9: bool) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+        '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    match byte {
+        0xA4 if latin9 => '€',
+        0xA6 if latin9 => 'Š',
+        0xA8 if latin9 => 'š',
+        0xB4 if latin9 => 'Ž',
+        0xB8 if latin9 => 'ž',
+        0xBC if latin9 => 'Œ',
+        0xBD if latin9 => 'œ',
+        0xBE if latin9 => 'Ÿ',
+        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
+        _ => byte as char,
+    }
 }
 
 /// The value of `key=` inside a header such as `text/plain; charset=utf-8`.
@@ -97,14 +144,15 @@ fn body_text(headers: &[(String, String)], body: &str, depth: usize) -> String {
     if !kind.starts_with("text/") {
         return String::new();
     }
-    let decoded = match get(headers, "content-transfer-encoding").map(str::to_lowercase).as_deref() {
+    let encoded = match get(headers, "content-transfer-encoding").map(str::to_lowercase).as_deref() {
         Some("base64") => {
-            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-            STANDARD.decode(compact).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+            let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            STANDARD.decode(bytes(&compact)).unwrap_or_default()
         }
-        Some("quoted-printable") => quoted_printable(body),
-        _ => body.to_owned(),
+        Some("quoted-printable") => quoted_printable(&bytes(body)),
+        _ => bytes(body),
     };
+    let decoded = decode(encoded, get(headers, "content-type").and_then(|v| param(v, "charset")).as_deref());
     if kind.starts_with("text/html") {
         let mut out = String::new();
         strip_tags(&decoded, &mut out);
@@ -151,9 +199,8 @@ fn strip_tags(html: &str, out: &mut String) {
     out.push_str(&unescape(&text));
 }
 
-fn quoted_printable(text: &str) -> String {
-    let mut bytes = Vec::with_capacity(text.len());
-    let raw = text.as_bytes();
+fn quoted_printable(raw: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
         if raw[i] == b'=' {
@@ -165,18 +212,17 @@ fn quoted_printable(text: &str) -> String {
                 i += 3;
                 continue;
             }
-            if let Some(hex) = text.get(i + 1..i + 3) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    bytes.push(b);
-                    i += 3;
-                    continue;
-                }
+            let digit = |at: usize| raw.get(at).and_then(|b| char::from(*b).to_digit(16));
+            if let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) {
+                bytes.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
             }
         }
         bytes.push(raw[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }
 
 /// `=?utf-8?B?...?=` and `=?utf-8?Q?...?=` words in a header.
@@ -184,17 +230,17 @@ fn decode_words(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
     while let Some(start) = rest.find("=?") {
-        out.push_str(&rest[..start]);
+        out.push_str(&decode(bytes(&rest[..start]), None));
         let tail = &rest[start + 2..];
         let parts: Vec<&str> = tail.splitn(4, '?').collect();
         let decoded = match parts.as_slice() {
-            [_charset, enc, data, after] if after.starts_with('=') => {
-                let text = match enc.to_ascii_lowercase().as_str() {
-                    "b" => STANDARD.decode(data).ok().map(|b| String::from_utf8_lossy(&b).into_owned()),
-                    "q" => Some(quoted_printable(&data.replace('_', " "))),
+            [charset, enc, data, after] if after.starts_with('=') => {
+                let encoded = match enc.to_ascii_lowercase().as_str() {
+                    "b" => STANDARD.decode(bytes(data)).ok(),
+                    "q" => Some(quoted_printable(&bytes(&data.replace('_', " ")))),
                     _ => None,
                 };
-                text.map(|t| (t, start + 2 + _charset.len() + 1 + enc.len() + 1 + data.len() + 2))
+                encoded.map(|b| (decode(b, Some(charset)), start + 2 + charset.len() + 1 + enc.len() + 1 + data.len() + 2))
             }
             _ => None,
         };
@@ -213,6 +259,6 @@ fn decode_words(value: &str) -> String {
             }
         }
     }
-    out.push_str(rest);
+    out.push_str(&decode(bytes(rest), None));
     out
 }

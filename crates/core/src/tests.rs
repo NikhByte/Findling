@@ -562,6 +562,33 @@ fn reads_email_files_with_encoded_headers_and_multipart_bodies() {
 }
 
 #[test]
+fn emails_in_older_encodings_keep_their_letters() {
+    let (_tmp, docs, _index) = setup();
+    let read = |bytes: &[u8]| {
+        fs::write(docs.join("m.eml"), bytes).unwrap();
+        mail::read(bytes)
+    };
+    // Plain bytes, quoted-printable and base64 in the body; raw and encoded words in the headers.
+    let latin = read(b"Subject: =?ISO-8859-1?Q?Andr=E9?= =?iso-8859-1?B?IOl06Q==?=\nFrom: Ren\xe9e <r@example.com>\nContent-Type: text/plain; charset=ISO-8859-1\n\nna\xefve gar\xe7on\n");
+    assert_eq!(latin, "From: Renée <r@example.com>\nSubject: André été\n\nnaïve garçon\n");
+    let qp = read(b"Content-Type: text/plain; charset=\"windows-1252\"\nContent-Transfer-Encoding: quoted-printable\n\n=93quoted=94 =96 5=80 caf=\n=E9\n");
+    assert_eq!(qp.trim(), "“quoted” – 5€ café");
+    let base64 = read(b"Content-Type: text/html; charset=iso-8859-15\nContent-Transfer-Encoding: base64\n\nPHA+pCA1IL12cmUgqDwvcD4=\n");
+    assert_eq!(base64.trim(), "€ 5 œvre š");
+    let multi = read(b"Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain; charset=cp1252\nContent-Transfer-Encoding: 8bit\n\n\x8cuvre\n--b--\n");
+    assert_eq!(multi.trim(), "Œuvre");
+    // UTF-8 is as before, also a letter whose last byte looks like a space in the old encodings.
+    let utf8 = read("Subject: voil\u{e0}\nContent-Type: text/plain\n\nd\u{e9}j\u{e0}\n".as_bytes());
+    assert_eq!(utf8, "Subject: voil\u{e0}\n\nd\u{e9}j\u{e0}\n");
+    // Without a charset, or with an unknown one, nothing breaks.
+    assert_eq!(read(b"To: a\n\nplain \xe9t\xe9\n").trim(), "To: a\n\nplain été");
+    assert_eq!(read(b"Content-Type: text/plain; charset=x-unknown\n\nok \xe9\n").trim(), "ok \u{fffd}");
+    for bad in ["=", "=4", "=é", "=+5", "a=\r", "=?iso-8859-1?q?=", "=?"] {
+        read(format!("Subject: {bad}\nContent-Transfer-Encoding: quoted-printable\n\n{bad}").as_bytes());
+    }
+}
+
+#[test]
 fn suggests_words_and_counts_files_by_month() {
     let (_tmp, docs, mut index) = setup();
     fs::write(docs.join("a.txt"), "invoice invoicing inventory ink\n").unwrap();
