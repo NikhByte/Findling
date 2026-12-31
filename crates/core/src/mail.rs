@@ -70,7 +70,7 @@ fn bytes(text: &str) -> Vec<u8> {
 }
 
 /// Bytes read as their charset says. Without one, as UTF-8, or as Windows letters when they are not that.
-fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
+pub(crate) fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
     let name = charset.unwrap_or_default().to_ascii_lowercase();
     // A language can follow the name, as in `utf-8*en`.
     let latin9 = match name.split('*').next().unwrap_or_default() {

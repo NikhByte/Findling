@@ -545,6 +545,43 @@ fn a_document_that_unpacks_to_too_much_is_read_only_so_far() {
     assert_eq!(office::read(&docs.join("repeat.xlsx")).unwrap().len(), 5 * 1024 * 1024);
 }
 
+/// A book of the given chapters, stored unpacked so that one can be damaged.
+fn book(chapters: &[(&str, &[u8])], damaged: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in chapters {
+        zip.start_file(*name, stored).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    let mut bytes = zip.finish().unwrap().into_inner();
+    // Changed after its checksum was taken, so this one cannot be read.
+    while let Some(at) = bytes.windows(damaged.len()).position(|w| w == damaged.as_bytes()) {
+        bytes[at] ^= 1;
+    }
+    bytes
+}
+
+#[test]
+fn one_unreadable_part_of_a_document_loses_only_itself() {
+    let (_tmp, docs, mut index) = setup();
+    let chapters: [(&str, &[u8]); 5] = [
+        ("c1.xhtml", b"<p>gooseberry</p>"),
+        ("c2.xhtml", b"<p>mulberry</p>"),
+        ("c3.xhtml", b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><p>cr\xe8me</p>"),
+        ("c4.xhtml", b"<p>stray \xff byte, elderberry</p>"),
+        ("c5.xhtml", b"\xff\xfe<\0p\0>\0q\0u\0i\0n\0c\0e\0<\0/\0p\0>\0"),
+    ];
+    fs::write(docs.join("some.epub"), book(&chapters, "mulberry")).unwrap();
+    fs::write(docs.join("none.epub"), book(&chapters[1..2], "mulberry")).unwrap();
+    let report = refresh(&mut index);
+    assert_eq!((report.added, report.failed), (1, 1));
+    for word in ["gooseberry", "crème", "elderberry", "quince"] {
+        assert_eq!(names(&index, word), ["some.epub"], "{word}");
+    }
+    assert!(names(&index, "mulberry").is_empty());
+}
+
 #[test]
 fn reads_email_files_with_encoded_headers_and_multipart_bodies() {
     let (_tmp, docs, mut index) = setup();

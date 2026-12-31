@@ -26,31 +26,30 @@ pub fn read(path: &Path) -> Result<String> {
     let mut names: Vec<String> = zip.file_names().filter_map(Result::ok).map(|n| n.into_owned()).collect();
     names.sort_by_key(|n| natural(n));
     let mut out = String::new();
-    let mut left = MAX_UNPACKED;
-    let mut part = |zip: &mut ZipArchive<std::fs::File>, name: &str, rules: &Rules, out: &mut String| -> Result<()> {
-        if let Some(xml) = xml_of(zip, name, &mut left, out.len())? {
+    let mut budget = Budget { left: MAX_UNPACKED, read: 0, lost: 0 };
+    let mut part = |zip: &mut ZipArchive<std::fs::File>, name: &str, rules: &Rules, out: &mut String| {
+        if let Some(xml) = budget.xml_of(zip, name, out.len()) {
             text_of(&xml, rules, out);
         }
-        Ok(())
     };
     match ext.as_str() {
         "docx" => {
             for name in names.iter().filter(|n| {
                 n.starts_with("word/") && ["document", "header", "footer", "footnotes", "endnotes"].iter().any(|p| n.starts_with(&format!("word/{p}"))) && n.ends_with(".xml")
             }) {
-                part(&mut zip, name, &Rules { only: Some(&["w:t"]), breaks: &["w:p"], spaces: &["w:tab"], gaps: &[], lines: &["w:br"] }, &mut out)?;
+                part(&mut zip, name, &Rules { only: Some(&["w:t"]), breaks: &["w:p"], spaces: &["w:tab"], gaps: &[], lines: &["w:br"] }, &mut out);
             }
         }
         "xlsx" => {
             // A cell holds only the number of its text in this list, so the list is read first.
             let mut strings = Strings::default();
             if names.iter().any(|n| n == "xl/sharedStrings.xml") {
-                if let Some(xml) = xml_of(&mut zip, "xl/sharedStrings.xml", &mut left, 0)? {
+                if let Some(xml) = budget.xml_of(&mut zip, "xl/sharedStrings.xml", 0) {
                     strings.read(&xml);
                 }
             }
             for name in names.iter().filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml")) {
-                if let Some(xml) = xml_of(&mut zip, name, &mut left, out.len())? {
+                if let Some(xml) = budget.xml_of(&mut zip, name, out.len()) {
                     cells_of(&xml, &mut strings, &mut out);
                 }
             }
@@ -66,7 +65,7 @@ pub fn read(path: &Path) -> Result<String> {
             for name in names.iter().filter(|n| {
                 (n.starts_with("ppt/slides/slide") || n.starts_with("ppt/notesSlides/notesSlide")) && n.ends_with(".xml")
             }) {
-                part(&mut zip, name, &Rules { only: Some(&["a:t"]), breaks: &["a:p"], spaces: &[], gaps: &[], lines: &["a:br"] }, &mut out)?;
+                part(&mut zip, name, &Rules { only: Some(&["a:t"]), breaks: &["a:p"], spaces: &[], gaps: &[], lines: &["a:br"] }, &mut out);
             }
         }
         "odt" | "ods" | "odp" => {
@@ -75,7 +74,7 @@ pub fn read(path: &Path) -> Result<String> {
                 "content.xml",
                 &Rules { only: None, breaks: &["text:p", "text:h", "table:table-row"], spaces: &["text:s", "text:tab"], gaps: &[], lines: &["text:line-break"] },
                 &mut out,
-            )?;
+            );
         }
         "epub" => {
             for name in names.iter().filter(|n| [".xhtml", ".html", ".htm"].iter().any(|e| n.to_ascii_lowercase().ends_with(e))) {
@@ -84,39 +83,82 @@ pub fn read(path: &Path) -> Result<String> {
                     name,
                     &Rules { only: None, breaks: &["p", "div", "h1", "h2", "h3", "h4", "li", "tr"], spaces: &[], gaps: &[], lines: &["br"] },
                     &mut out,
-                )?;
+                );
             }
         }
         _ => bail!("not a document type"),
+    }
+    if crate::ocr::cancelled() {
+        bail!("reading took too long");
+    }
+    // One damaged part loses only itself, but a document with nothing readable is unreadable.
+    if budget.read == 0 && budget.lost > 0 {
+        bail!("not a readable document");
     }
     out.truncate(floor(&out, MAX_TEXT));
     Ok(out)
 }
 
-/// One part, unpacked. None once there is all the text that is kept, or nothing left to unpack.
-fn xml_of(zip: &mut ZipArchive<std::fs::File>, name: &str, left: &mut u64, kept: usize) -> Result<Option<String>> {
-    if crate::ocr::cancelled() {
-        bail!("reading took too long");
-    }
-    if *left == 0 || kept >= MAX_TEXT {
-        return Ok(None);
-    }
-    let part = zip.by_name(name)?;
-    let limit = MAX_PART.min(*left);
-    // Room for all of it at once, or growing would take twice as much.
-    let mut bytes = Vec::with_capacity(part.size().min(limit) as usize + 1);
-    part.take(limit).read_to_end(&mut bytes)?;
-    *left -= bytes.len() as u64;
-    let xml = String::from_utf8(bytes).or_else(|e| {
-        let error = e.utf8_error();
-        let mut bytes = e.into_bytes();
-        // A part cut at the limit may end inside a letter.
-        if error.error_len().is_none() {
-            bytes.truncate(error.valid_up_to());
+/// What may still be unpacked from a document, and how its parts fared.
+struct Budget {
+    left: u64,
+    read: usize,
+    lost: usize,
+}
+
+impl Budget {
+    /// One part, unpacked. None if it cannot be read, or once there is all the text that is kept, or nothing left
+    /// to unpack.
+    fn xml_of(&mut self, zip: &mut ZipArchive<std::fs::File>, name: &str, kept: usize) -> Option<String> {
+        if self.left == 0 || kept >= MAX_TEXT || crate::ocr::cancelled() {
+            return None;
         }
-        String::from_utf8(bytes)
-    })?;
-    Ok(Some(xml))
+        let limit = MAX_PART.min(self.left);
+        let mut unpack = || -> Result<Vec<u8>> {
+            let part = zip.by_name(name)?;
+            // Room for all of it at once, or growing would take twice as much.
+            let mut bytes = Vec::with_capacity(part.size().min(limit) as usize + 1);
+            part.take(limit).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        match unpack() {
+            Ok(bytes) => {
+                self.left -= bytes.len() as u64;
+                self.read += 1;
+                Some(text_in(bytes))
+            }
+            Err(_) => {
+                self.lost += 1;
+                None
+            }
+        }
+    }
+}
+
+/// A part as text, in the encoding it declares where that is one we know. Bad bytes lose only their letter.
+fn text_in(bytes: Vec<u8>) -> String {
+    let wide = |pair: fn([u8; 2]) -> u16| String::from_utf16_lossy(&bytes[2..].as_chunks::<2>().0.iter().map(|c| pair(*c)).collect::<Vec<_>>());
+    match bytes.get(..2) {
+        Some([0xFF, 0xFE]) => return wide(u16::from_le_bytes),
+        Some([0xFE, 0xFF]) => return wide(u16::from_be_bytes),
+        _ => {}
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            let bytes = e.into_bytes();
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+            // `encoding="..."` in XML, `charset=...` in a web page.
+            let declared = ["encoding=", "charset="].iter().find_map(|key| {
+                let value = head.split_once(key)?.1.trim_start_matches(['"', '\'']);
+                value.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').next()
+            });
+            match declared {
+                Some(name) => crate::mail::decode(bytes, Some(name)),
+                None => String::from_utf8_lossy(&bytes).into_owned(),
+            }
+        }
+    }
 }
 
 const MAX_STRINGS: usize = 1_000_000;
