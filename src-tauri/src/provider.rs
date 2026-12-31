@@ -102,10 +102,11 @@ impl Provider {
     }
 
     /// "Show all results" in the overview: bring up the Findling window.
-    fn launch_search(&self, _terms: Vec<String>, _timestamp: u32) {
+    fn launch_search(&self, terms: Vec<String>, _timestamp: u32) {
         self.touch();
         if let Ok(exe) = std::env::current_exe() {
-            let _ = Command::new(exe).spawn();
+            // The words go last: everything after --search is taken as text.
+            let _ = Command::new(exe).arg("--search").args(terms).spawn();
         }
     }
 }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod handoff;
 mod indexer;
 mod platform;
 #[cfg(target_os = "linux")]
@@ -14,6 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use findling_core::extract::render_page;
 use findling_core::library::{Counts, Folder};
 use findling_core::{default_db_path, marks, Index, Kind, Mark, Mode, Scope, Sort, WordCount};
+use handoff::{PendingQuery, QuickBlur, WindowMemory};
 use indexer::{Indexer, Status};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -741,17 +743,39 @@ fn close_window(window: tauri::Window) -> Reply<()> {
 
 /// Hides the window the call came from. The quick-open window is kept for the next time.
 #[tauri::command]
-fn hide_window(window: tauri::Window) -> Reply<()> {
+fn hide_window(window: tauri::Window, blur: State<'_, QuickBlur>) -> Reply<()> {
+    // Closed on purpose, so the next press of the shortcut opens it again.
+    if window.label() == "quick" {
+        blur.0.lock().map_err(fail)?.take();
+    }
     window.hide().map_err(fail)
 }
 
-/// Brings up the main window, from the quick-open window.
+/// Brings up the main window, from the quick-open window, with what was typed there.
+/// Async, because it may have to make the window, which Windows cannot do from the main thread.
 #[tauri::command]
-fn open_main(app: tauri::AppHandle) {
-    show(&app);
+async fn open_main(app: tauri::AppHandle, text: Option<String>) {
+    search_for(&app, text.unwrap_or_default().trim());
+}
+
+/// Shows the main window and puts the words in its search box. No words leaves the box as it is.
+fn search_for(app: &tauri::AppHandle, text: &str) {
+    if !text.is_empty() {
+        // Kept until the window takes it, in case its page is still loading.
+        *app.state::<PendingQuery>().0.lock().unwrap() = Some(text.to_owned());
+        let _ = app.emit_to("main", "search-for", text);
+    }
+    show(app);
+    app.state::<QuickBlur>().0.lock().unwrap().take();
     if let Some(window) = app.get_webview_window("quick") {
         let _ = window.hide();
     }
+}
+
+/// The words handed to the main window that it has not shown yet.
+#[tauri::command]
+fn take_query(pending: State<'_, PendingQuery>) -> Option<String> {
+    pending.0.lock().ok()?.take()
 }
 
 #[derive(Serialize)]
@@ -878,7 +902,8 @@ async fn timeline() -> Reply<Vec<(String, usize)>> {
 /// The small centred search window. Shown if hidden, hidden if it is already in front.
 fn toggle_quick(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("quick") {
-        if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) {
+        let since_blur = app.state::<QuickBlur>().0.lock().unwrap().take().map(|at| at.elapsed());
+        if handoff::closes_quick(window.is_visible().unwrap_or(false), window.is_focused().unwrap_or(false), since_blur) {
             let _ = window.hide();
         } else {
             let _ = window.show();
@@ -902,6 +927,11 @@ fn toggle_quick(app: &tauri::AppHandle) {
 }
 
 fn show(app: &tauri::AppHandle) {
+    // The main window is gone if it was closed while the quick-open window kept the app running.
+    // Not while still starting, when setup is about to make it.
+    if app.get_webview_window("main").is_none() && app.try_state::<HasTray>().is_some() {
+        let _ = handoff::build_main(app, true);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -943,7 +973,7 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
 fn main() {
     // GNOME starts the app this way to ask for search results. No window, no single-instance check.
     #[cfg(target_os = "linux")]
-    if std::env::args().any(|a| a == "--search-provider") {
+    if handoff::launched().provider {
         if let Err(e) = provider::run() {
             eprintln!("search provider: {e}");
             std::process::exit(1);
@@ -954,7 +984,13 @@ fn main() {
         // Running the command again shows the window, or closes it if it is in front.
         // Bind it to a desktop shortcut.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
-            if args.iter().any(|a| a == "--quick") {
+            let asked = handoff::launch(&args);
+            if let Some(text) = asked.search {
+                // Always shows the window: this is a request to see results, not the toggle.
+                search_for(app, &text);
+                return;
+            }
+            if asked.quick {
                 toggle_quick(app);
                 return;
             }
@@ -966,38 +1002,55 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        // Here and not in setup: a second launch can arrive before setup has run.
+        .manage(PendingQuery::default())
+        .manage(QuickBlur::default())
+        .manage(WindowMemory::default())
         .setup(|app| {
             let bundled = app.path().resource_dir().ok().map(|d| d.join("models"));
             app.manage(Indexer::start(bundled));
             app.manage(FolderList::default());
             // Without a tray the app still works; closing then quits.
             let tray = add_tray(app).is_ok();
+            let asked = handoff::launched();
+            // Words to search for always bring up the main window.
+            let quick = tray && asked.search.is_none() && asked.quick;
+            let hidden = quick || (tray && asked.search.is_none() && asked.hidden);
+            if let Some(text) = asked.search.filter(|t| !t.is_empty()) {
+                *app.state::<PendingQuery>().0.lock().unwrap() = Some(text);
+            }
+            handoff::build_main(app.handle(), !hidden)?;
             app.manage(HasTray(tray));
-            if tray && std::env::args().any(|a| a == "--quick") {
+            if quick {
                 // Started by the quick-open shortcut: only the small window, the main one stays hidden.
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
                 toggle_quick(app.handle());
-            } else if tray && std::env::args().any(|a| a == "--hidden") {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main" {
+                    handoff::remember_window(window.app_handle());
+                }
                 if window.state::<HasTray>().0 && setting("close_to_tray").as_deref() == Some("true") {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
+            WindowEvent::Focused(focused) if window.label() == "quick" => handoff::quick_focus(window.app_handle(), *focused),
+            WindowEvent::Resized(_) if window.label() == "main" => handoff::remember_window_soon(window.app_handle()),
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
-            search, select_all, duplicates, preview, info, suggest, timeline, collections, hide_window, open_main, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, include_project, rescan, thumbnail,
+            search, select_all, duplicates, preview, info, suggest, timeline, collections, hide_window, open_main, take_query, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, include_project, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to start Findling");
+        .build(tauri::generate_context!())
+        .expect("failed to start Findling")
+        .run(|app, event| {
+            // "Quit" in the tray ends the app without closing the window first.
+            if let tauri::RunEvent::Exit = event {
+                handoff::remember_window(app);
+            }
+        });
 }

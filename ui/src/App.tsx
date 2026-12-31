@@ -1,5 +1,6 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { dragFile, dragFiles, duration, pausedText, slowNote, fileName, folderName, shortFolder, shortDate, tilde, type Card, type Overview, type Preview, type WordCount } from './api';
@@ -169,6 +170,32 @@ export default function App() {
       document.removeEventListener('visibilitychange', look);
     };
   }, [reload]);
+
+  // Words handed over by the desktop's search or by quick-open.
+  useEffect(() => {
+    const take = () =>
+      invoke<string | null>('take_query')
+        .then((text) => {
+          if (!text) return;
+          setQuery(text);
+          setScope({ kind: null, folder: null });
+          setShowSettings(false);
+          setDupes(false);
+          setTrashing(null);
+          setBulkTrash(false);
+          setLookingNow(false);
+          setDropdown(false);
+          stepping.current = false;
+          input.current?.focus();
+        })
+        .catch(report);
+    const heard = listen('search-for', take);
+    // Also asked once the listener is in place, for words that came before the page was ready.
+    heard.then(take).catch(report);
+    return () => {
+      heard.then((off) => off()).catch(() => {});
+    };
+  }, [report]);
 
   const theme = overview?.settings.theme ?? 'system';
   useEffect(() => {
