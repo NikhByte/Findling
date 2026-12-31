@@ -51,13 +51,22 @@ fn tokens(input: &str) -> Vec<(String, bool)> {
     let mut quoted = false;
     // Inside in:"...", which is a folder whose name has spaces and not a phrase.
     let mut folder = false;
+    // Inside -"...", a phrase to leave out. It is handed on with a quote in front, which no other token can have.
+    let mut without = false;
     for c in input.chars() {
         match c {
             '"' if quoted => {
+                if std::mem::take(&mut without) {
+                    current.insert(0, '"');
+                }
                 found.push((std::mem::take(&mut current), !folder));
                 (quoted, folder) = (false, false);
             }
             '"' if current.eq_ignore_ascii_case("in:") => (quoted, folder) = (true, true),
+            '"' if current == "-" => {
+                current.clear();
+                (quoted, without) = (true, true);
+            }
             '"' => {
                 if !current.is_empty() {
                     found.push((std::mem::take(&mut current), false));
@@ -73,7 +82,8 @@ fn tokens(input: &str) -> Vec<(String, bool)> {
         }
     }
     // A quote still open while typing counts as a phrase so far.
-    if !current.is_empty() {
+    // A phrase to leave out only counts once it is closed, or the list would empty while it is typed.
+    if !current.is_empty() && !without {
         found.push((current, quoted && !folder));
     }
     found
@@ -108,9 +118,13 @@ fn parse_on(input: &str, today: NaiveDate) -> Query {
     let mut query = Query::default();
     for (token, quoted) in tokens(input) {
         if quoted {
+            let (list, token) = match token.strip_prefix('"') {
+                Some(rest) => (&mut query.exclude, rest),
+                None => (&mut query.words, token.as_str()),
+            };
             let phrase = token.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
             if !phrase.is_empty() {
-                query.words.push(phrase);
+                list.push(phrase);
             }
             continue;
         }
@@ -119,6 +133,10 @@ fn parse_on(input: &str, today: NaiveDate) -> Query {
             continue;
         }
         let token = token.to_lowercase();
+        // A minus on its own is one still being typed.
+        if token == "-" {
+            continue;
+        }
         if token.len() > 1 && token.starts_with('-') && !token.starts_with("--") {
             query.exclude.push(token[1..].to_owned());
             continue;
@@ -386,6 +404,17 @@ mod tests {
         assert_eq!(q.words, ["invoice", "12:30", "https://x.y"]);
         assert_eq!((q.kind, q.folders.as_slice()), (Some("pdf"), &["docs".to_owned()][..]));
         assert_eq!((q.from, q.until), (None, None));
+    }
+
+    #[test]
+    fn a_minus_before_a_phrase_leaves_the_phrase_out() {
+        let q = parse_on("report -\"Some  Phrase\" -old", day(2026, 3, 10));
+        assert_eq!((q.words, q.exclude), (vec!["report".to_owned()], vec!["some phrase".to_owned(), "old".to_owned()]));
+        // Half typed: nothing is searched for or left out yet.
+        for typed in ["report -", "report -\"", "report -\"some ph", "report -\"\""] {
+            let q = parse_on(typed, day(2026, 3, 10));
+            assert_eq!((q.words, q.exclude), (vec!["report".to_owned()], Vec::<String>::new()), "{typed}");
+        }
     }
 
     #[test]

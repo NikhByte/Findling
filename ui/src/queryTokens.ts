@@ -2,9 +2,13 @@
 
 const FILTER_KEYS = ['type', 'date', 'before', 'after', 'in', 'is', 'has', 'size', 'pages', 'near'];
 
-export const tokens = (query: string) => query.match(/in:"[^"]*"?|"[^"]*"|\S+/gi) ?? [];
+// Split as the search itself splits: a quote starts a phrase wherever it is, closed or not.
+export const tokens = (query: string) => query.match(/(?:in:|-)?"[^"]*"?|[^\s"]+/gi) ?? [];
 
-const text = (list: string[]) => (list.length ? `${list.join(' ')} ` : '');
+// A quote still open is closed when the box is rewritten, so that a chosen filter does not end up inside it.
+const closed = (token: string) => (/^(in:|-)?"[^"]*$/i.test(token) ? `${token}"` : token);
+
+const text = (list: string[]) => (list.length ? `${list.map(closed).join(' ')} ` : '');
 
 export const isFilter = (token: string) =>
   FILTER_KEYS.some((key) => token.toLowerCase().startsWith(`${key}:`) && token.length > key.length + 1);

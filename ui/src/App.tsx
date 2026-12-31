@@ -260,7 +260,7 @@ export default function App() {
     };
   }, [settled, scope, files, revision]);
   const dropWord = (word: string) =>
-    setQuery(query.replace(/"[^"]*"|\S+/g, (token) => (token.replace(/"/g, '').toLowerCase() === word ? '' : token)).replace(/\s+/g, ' ').trimStart());
+    setQuery(query.replace(/-?"[^"]*"?|\S+/g, (token) => (token.replace(/"/g, '').toLowerCase() === word ? '' : token)).replace(/\s+/g, ' ').trimStart());
   const scored = cards.some((c) => c.score !== null);
   useEffect(() => setViewing(false), [settled, scope, view]);
   useEffect(() => { picking.current++; setChecked([]); setBulkTrash(false); }, [settled, scope, view]);
