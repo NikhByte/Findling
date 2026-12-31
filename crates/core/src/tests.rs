@@ -2115,3 +2115,24 @@ fn ordinary_words_are_not_read_as_amounts_or_references() {
     assert_eq!(of("PNR4521367890 and Invoice No.20261234", "reference"), ["4521367890", "20261234"]);
     assert!(!category::Category::Receipt.fits("name\ninvoice total paid, hours 7"));
 }
+
+#[test]
+fn the_timeline_counts_by_local_month_like_the_date_filter() {
+    if !in_zone("Asia/Kolkata", "tests::the_timeline_counts_by_local_month_like_the_date_filter") {
+        return;
+    }
+    let (_tmp, docs, mut index) = setup();
+    // 20:00 UTC on 31 March is already 1 April in India; 12:00 is not.
+    for (name, seconds) in [("late.txt", 1_774_987_200), ("noon.txt", 1_774_958_400)] {
+        let file = docs.join(name);
+        fs::write(&file, "kettle").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+    }
+    refresh(&mut index);
+    let months = index.timeline(12).unwrap();
+    assert_eq!(months, [("2026-04".to_owned(), 1), ("2026-03".to_owned(), 1)]);
+    for (month, count) in months {
+        assert_eq!(names(&index, &format!("date:{month}")).len(), count, "{month}");
+    }
+}

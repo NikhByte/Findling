@@ -736,12 +736,12 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// How many files were last changed in each month, newest month first.
+    /// How many files were last changed in each month, newest month first. Months are local ones, as in `date:`.
     pub fn timeline(&self, months: usize) -> Result<Vec<(String, usize)>> {
         Ok(self
             .db
             .prepare(
-                "SELECT strftime('%Y-%m', mtime / 1000000000, 'unixepoch') AS month, count(*) FROM files
+                "SELECT strftime('%Y-%m', mtime / 1000000000, 'unixepoch', 'localtime') AS month, count(*) FROM files
                  WHERE mtime > 0 GROUP BY month ORDER BY month DESC LIMIT ?1",
             )?
             .query_map([months as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
