@@ -934,6 +934,11 @@ fn setting(key: &str) -> Option<String> {
     open_index().ok()?.setting(key).ok()?
 }
 
+/// Whether closing the main window leaves Findling running, reachable from the tray.
+fn keeps_running(app: &tauri::AppHandle) -> bool {
+    app.state::<HasTray>().0 && setting("close_to_tray").as_deref() == Some("true")
+}
+
 /// The tray icon keeps Findling reachable while its window is closed.
 fn add_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Findling", true, None::<&str>)?;
@@ -1023,13 +1028,15 @@ fn main() {
                 if window.label() == "main" {
                     handoff::remember_window(window.app_handle());
                 }
-                if window.state::<HasTray>().0 && setting("close_to_tray").as_deref() == Some("true") {
+                if keeps_running(window.app_handle()) {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
             WindowEvent::Focused(focused) if window.label() == "quick" => handoff::quick_focus(window.app_handle(), *focused),
             WindowEvent::Resized(_) if window.label() == "main" => handoff::remember_window_soon(window.app_handle()),
+            // The hidden quick-open window would keep the program alive with nothing to show for it.
+            WindowEvent::Destroyed if window.label() == "main" && !keeps_running(window.app_handle()) => window.app_handle().exit(0),
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
