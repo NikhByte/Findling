@@ -20,6 +20,21 @@ import { Sidebar, type Scope } from './Sidebar';
 
 const BADGE = { text: 'TXT', pdf: 'PDF', image: 'IMG' };
 const PAGE = 120;
+/** How long typing has to pause before the words are searched for. */
+const SETTLE_MS = 80;
+/** An arrow key coming again this soon is being held down, and then the preview waits this long. */
+const HELD_MS = 100;
+const PREVIEW_WAIT_MS = 60;
+
+/** What the cards on screen were searched with. */
+interface Asked { query: string | null; scope: Scope; sort: string; mode: string; partial: boolean; minScore: number; lookalikes: string }
+
+/** A choice that goes back to `initial` when `key` changes, before anything is asked with the old choice. */
+function useResetOn<T>(key: string, initial: T): [T, (value: T) => void] {
+  const [state, setState] = useState({ key, value: initial });
+  if (state.key !== key) setState({ key, value: initial });
+  return [state.key === key ? state.value : initial, (value) => setState({ key, value })];
+}
 
 /** What each result size changes: picture, text, spacing and the cut-out of the match. */
 const SIZES: Record<string, { thumb: string; name: string; snippet: string; pad: string; crop: string }> = {
@@ -47,11 +62,32 @@ function More({ onSeen }: { onSeen: () => void }) {
 }
 
 export default function App() {
-  const [query, setQuery] = useState('');
+  // `query` is what the box shows. `settled` is what is searched for: it follows typing after a short pause.
+  const [{ query, settled }, setText] = useState({ query: '', settled: '' });
+  // Waiting to be done with the results for words that are not on screen yet.
+  const later = useRef<{ query: string; act: (found: Card[], at: Asked) => void } | null>(null);
+  // Words picked, not typed (a chip, a suggestion, another window), are searched for at once.
+  const setQuery = useCallback((next: string | ((now: string) => string)) => {
+    later.current = null;
+    setText((now) => {
+      const text = typeof next === 'function' ? next(now.query) : next;
+      return { query: text, settled: text };
+    });
+  }, []);
+  // Typed by hand. Clearing the box does not wait.
+  const type = (text: string) => {
+    later.current = null;
+    setText((now) => ({ query: text, settled: text.trim() ? now.settled : text }));
+  };
+  useEffect(() => {
+    if (query === settled) return;
+    const timer = window.setTimeout(() => setText((now) => ({ query: now.query, settled: now.query })), SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query, settled]);
   const [scope, setScope] = useState<Scope>({ kind: null, folder: null });
   const [sort, setSort] = useState('best');
-  const [limit, setLimit] = useState(PAGE);
   const [cards, setCards] = useState<Card[]>([]);
+  const [shown, setShown] = useState<Asked>({ query: null, scope: { kind: null, folder: null }, sort: 'best', mode: 'all', partial: false, minScore: 0, lookalikes: 'on' });
   const [selected, setSelected] = useState<number | null>(null);
   const [page, setPage] = useState<number | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -75,16 +111,18 @@ export default function App() {
   // The relevance choice belongs to the search it was made for: a new search starts at Any, and a
   // restart does too, so a forgotten Strong can never hide matches.
   const [relevance, setRelevance] = useState({ query: '', min: 0 });
-  const minScore = relevance.query === query ? relevance.min : 0;
-  const setMinScore = (min: number) => setRelevance({ query, min });
+  const minScore = relevance.query === settled ? relevance.min : 0;
+  const setMinScore = (min: number) => setRelevance({ query: settled, min });
   const [hidden, setHidden] = useState(0);
-  const [partial, setPartial] = useState(false);
+  const [partial, setPartial] = useResetOn(JSON.stringify([settled, scope, mode]), false);
+  const [limit, setLimit] = useResetOn(JSON.stringify([settled, scope, sort, mode, partial]), PAGE);
   // Pictures that look like the typed words, listed below the real matches.
   const [lookalikes, setLookalikes] = useStored<string>('lookalikes', 'on');
   const [loading, setLoading] = useState(true);
   const [took, setTook] = useState<number | null>(null);
   const [tipSeen, setTipSeen] = useStored<number>('tipSeen', 0);
-  const [counts, setCounts] = useState<WordCount[]>([]);
+  const [counted, setCounted] = useState<{ query: string; scope: Scope | null; words: WordCount[] }>({ query: '', scope: null, words: [] });
+  const counts = counted.words;
   // Several results picked with Ctrl or Shift for copying, opening or trashing together.
   const [checked, setChecked] = useState<number[]>([]);
   // Paths of files picked by "select all" that have no card loaded.
@@ -100,7 +138,10 @@ export default function App() {
   const stepping = useRef(false);
   // What the search box held right after the last paste into it.
   const pasted = useRef<string | null>(null);
-  const suggestions = useSuggestions(query);
+  const suggestions = useSuggestions(query, settled);
+  // True when the last move through the results came from a held arrow key.
+  const held = useRef(false);
+  const stepped = useRef(0);
   const offered = dropdown && !showSettings ? offers(query, suggestions) : [];
   // The suggestion the arrow keys are on.
   const [offer, setOffer] = useState(-1);
@@ -143,7 +184,8 @@ export default function App() {
     let stale = false;
     const started = performance.now();
     setLoading(true);
-    invoke<Card[]>('search', { query, kind: scope.kind, folder: scope.folder, sort, group, mode, partial, limit, lookalikes: lookalikes !== 'off' })
+    const asked: Asked = { query: settled, scope, sort, mode, partial, minScore, lookalikes };
+    invoke<Card[]>('search', { query: settled, kind: scope.kind, folder: scope.folder, sort, group, mode, partial, limit, lookalikes: lookalikes !== 'off' })
       .then((all) => {
         if (stale) return;
         setTook(Math.round(performance.now() - started));
@@ -151,7 +193,13 @@ export default function App() {
         const found = minScore ? all.filter((c) => c.score === null || c.score >= minScore) : all;
         setHidden(all.length - found.length);
         setCards(found);
+        setShown(asked);
         setSelected((id) => (found.some((c) => c.id === id) ? id : (found[0]?.id ?? null)));
+        const next = later.current;
+        if (next?.query === settled) {
+          later.current = null;
+          next.act(found, asked);
+        }
       })
       .catch((e) => {
         if (stale) return;
@@ -161,33 +209,33 @@ export default function App() {
     return () => {
       stale = true;
     };
-  }, [query, scope, sort, group, mode, partial, minScore, limit, files, lookalikes, report]);
+  }, [settled, scope, sort, group, mode, partial, minScore, limit, files, lookalikes, report]);
 
-  useEffect(() => setLimit(PAGE), [query, scope, sort, mode, partial]);
-  useEffect(() => setPartial(false), [query, scope, mode]);
   // When no file has every word, show the files that have some of them instead of an empty list.
   useEffect(() => {
-    if (!loading && mode === 'all' && !partial && cards.length === 0 && counts.some((c) => c.files > 0)) setPartial(true);
-  }, [loading, mode, partial, cards.length, counts]);
+    // Only once both the cards and the counts are for what is being asked now.
+    const current = shown.query === settled && shown.scope === scope && shown.mode === mode && counted.query === settled && counted.scope === scope;
+    if (current && !loading && mode === 'all' && !partial && !shown.partial && cards.length === 0 && counted.words.some((c) => c.files > 0)) setPartial(true);
+  });
   useEffect(() => {
     let stale = false;
-    invoke<WordCount[]>('word_counts', { query, kind: scope.kind, folder: scope.folder })
-      .then((found) => !stale && setCounts(found))
+    invoke<WordCount[]>('word_counts', { query: settled, kind: scope.kind, folder: scope.folder })
+      .then((words) => !stale && setCounted({ query: settled, scope, words }))
       .catch(() => {});
     return () => {
       stale = true;
     };
-  }, [query, scope, files]);
+  }, [settled, scope, files]);
   const dropWord = (word: string) =>
     setQuery(query.replace(/"[^"]*"|\S+/g, (token) => (token.replace(/"/g, '').toLowerCase() === word ? '' : token)).replace(/\s+/g, ' ').trimStart());
   const scored = cards.some((c) => c.score !== null);
-  useEffect(() => setViewing(false), [query, scope, view]);
-  useEffect(() => { picking.current++; setChecked([]); setBulkTrash(false); }, [query, scope, view]);
-  useEffect(() => setPage(null), [selected, query]);
+  useEffect(() => setViewing(false), [settled, scope, view]);
+  useEffect(() => { picking.current++; setChecked([]); setBulkTrash(false); }, [settled, scope, view]);
+  useEffect(() => setPage(null), [selected, settled]);
   useEffect(() => {
     setPicked([]);
     setCopied(false);
-  }, [selected, query, page]);
+  }, [selected, settled, page]);
 
   // Only when the selection moves, so that refreshes do not pull a scrolled list back.
   useEffect(() => {
@@ -205,17 +253,24 @@ export default function App() {
       return;
     }
     let stale = false;
-    invoke<Preview>('preview', { id: selected, terms: JSON.parse(terms), page })
-      .then((p) => {
-        if (!stale) setPreview(p);
-      })
-      .catch((e) => {
-        if (stale) return;
-        setPreview(null);
-        report(e);
-      });
+    const load = () => {
+      invoke<Preview>('preview', { id: selected, terms: JSON.parse(terms), page })
+        .then((p) => {
+          if (!stale) setPreview(p);
+        })
+        .catch((e) => {
+          if (stale) return;
+          setPreview(null);
+          report(e);
+        });
+    };
+    // Files run past by a held arrow key are not opened.
+    const timer = held.current ? window.setTimeout(load, PREVIEW_WAIT_MS) : undefined;
+    held.current = false;
+    if (timer === undefined) load();
     return () => {
       stale = true;
+      window.clearTimeout(timer);
     };
   }, [selected, terms, page, modified, previewing, report]);
 
@@ -317,19 +372,33 @@ export default function App() {
     sweep.current.at = at;
   };
   const picks = new Set(checked);
+  // Does something with the results for the words in the box: at once when they are on screen, and as soon
+  // as they arrive otherwise. Never with the results of earlier words.
+  const withResults = (act: (found: Card[], at: Asked) => void) => {
+    if (shown.query === query) return act(cards, shown);
+    setQuery(query);
+    later.current = { query, act };
+  };
   // Every file that matches, not only the ones loaded so far.
-  const selectAll = () => {
+  const selectAll = () => withResults((list, at) => {
     const asked = ++picking.current;
-    setChecked(cards.map((c) => c.id));
-    invoke<{ id: number; path: string; score: number | null }[]>('select_all', { query, kind: scope.kind, folder: scope.folder, sort, mode, partial, lookalikes: lookalikes !== 'off' })
+    setChecked(list.map((c) => c.id));
+    invoke<{ id: number; path: string; score: number | null }[]>('select_all', { query: at.query, kind: at.scope.kind, folder: at.scope.folder, sort: at.sort, mode: at.mode, partial: at.partial, lookalikes: at.lookalikes !== 'off' })
       .then((all) => {
         if (asked !== picking.current) return;
-        const found = minScore ? all.filter((c) => c.score === null || c.score >= minScore) : all;
+        const found = at.minScore ? all.filter((c) => c.score === null || c.score >= at.minScore) : all;
         setUnloaded(new Map(found.map((c) => [c.id, c.path])));
         setChecked(found.map((c) => c.id));
       })
       .catch(report);
-  };
+  });
+  // A click or leaving the window means whatever was waiting for results is no longer wanted.
+  useEffect(() => {
+    const drop = () => { later.current = null; };
+    window.addEventListener('mousedown', drop, true);
+    window.addEventListener('blur', drop);
+    return () => { window.removeEventListener('mousedown', drop, true); window.removeEventListener('blur', drop); };
+  }, []);
   const clearChecked = () => {
     picking.current++;
     setChecked([]);
@@ -441,6 +510,7 @@ export default function App() {
 
   const onKeyDown = (e: KeyboardEvent) => {
       if (dupes) return;
+    if (e.key !== 'Enter') later.current = null;
     if (trashing !== null) {
       // While asking, only Enter and Escape do anything.
       e.preventDefault();
@@ -490,10 +560,22 @@ export default function App() {
       const columns = tiles ? getComputedStyle(tiles).gridTemplateColumns.split(' ').length : 1;
       const step = { ArrowUp: -columns, ArrowDown: columns, ArrowLeft: -1, ArrowRight: 1 }[e.key as 'ArrowUp'];
       const next = cards[Math.max(0, Math.min(cards.length - 1, at + step))];
+      const now = performance.now();
+      held.current = e.repeat || now - stepped.current < HELD_MS;
+      stepped.current = now;
       if (next) setSelected(next.id);
-    } else if (e.key === 'Enter' && e.target === input.current && selected !== null) {
-      if (grid && !viewing && !e.ctrlKey) setViewing(true);
-      else open(selected, e.ctrlKey);
+    } else if (e.key === 'Enter' && e.target === input.current && (shown.query !== query || selected !== null)) {
+      // Pressed before the results for these words are here: they are asked for now, and the first one is
+      // opened when it arrives, never the one that was first for the earlier words.
+      const waiting = shown.query !== query;
+      const folder = e.ctrlKey;
+      withResults((list) => {
+        const id = waiting ? list[0]?.id : selected;
+        if (id === undefined || id === null) return;
+        if (waiting) setSelected(id);
+        if (grid && (waiting || !viewing) && !folder) setViewing(true);
+        else open(id, folder);
+      });
     } else if (e.key === 'Delete' && e.ctrlKey && selected !== null) {
       e.preventDefault();
       setTrashing(selected);
@@ -576,8 +658,10 @@ export default function App() {
       <section className="flex-1" />
     );
 
-  const more = reached && <More key={limit} onSeen={() => setLimit((n) => n * 2)} />;
+  const more = reached && <More key={limit} onSeen={() => setLimit(limit * 2)} />;
   const hasFilters = tokens(query).some(isFilter);
+  // Results of earlier words stay on screen, faded if the new ones take longer than a moment.
+  const older = shown.query !== null && shown.query !== query ? ' opacity-60 transition-opacity delay-200' : '';
   const link = 'underline cursor-pointer text-(--accent)';
   const nothing = loading ? (
     <div className="p-3 space-y-3" aria-busy="true">
@@ -636,7 +720,7 @@ export default function App() {
             aria-activedescendant={offer >= 0 ? `offer-${offer}` : undefined}
             placeholder={scope.folder ? `Search in ${fileName(scope.folder)}` : 'Search your documents and screenshots'}
             value={query}
-            onChange={(e) => { stepping.current = false; if ((e.nativeEvent as InputEvent).inputType === 'insertFromPaste') pasted.current = e.target.value; setQuery(e.target.value); setShowSettings(false); setDropdown(true); }}
+            onChange={(e) => { stepping.current = false; if ((e.nativeEvent as InputEvent).inputType === 'insertFromPaste') pasted.current = e.target.value; type(e.target.value); setShowSettings(false); setDropdown(true); }}
             onClick={() => { stepping.current = false; setDropdown(true); }}
             onBlur={() => setDropdown(false)}
             onKeyDown={(e) => {
@@ -737,6 +821,7 @@ export default function App() {
             onAdd={pick}
             onRemoveRoot={removeRoot}
             onRestore={(path) => run('set_excluded', { path, exclude: false })}
+            onIncludeProject={(path, include) => run('include_project', { path, include })}
             onRescan={(reread, clear) => run('rescan', { reread, clear }).then(() => say('Reading started'))}
             onOpenData={() => invoke('open_path', { path: overview.data_dir }).catch(report)}
           />
@@ -820,7 +905,7 @@ export default function App() {
 
             <main className="flex-1 flex min-h-0">
               {grid && !viewing ? (
-                <div className="flex-1 overflow-auto flex flex-col">
+                <div className={`flex-1 overflow-auto flex flex-col${older}`}>
                   {selectionBar && <div className="sticky top-0 z-20">{selectionBar}</div>}
                   {cards.length === 0 ? nothing : <Grid onPress={press} onTick={tick} onSweep={sweepOver} size={tile} cards={cards} selected={selected} checked={checked} onPick={click} onDragCard={dragCard} onView={(id) => { setSelected(id); setViewing(true); }} />}
                   {more}
@@ -829,7 +914,7 @@ export default function App() {
                 <>
                   {!grid && (
                     <>
-                    <ul className={`shrink-0 overflow-auto flex flex-col ${checked.length ? 'selecting' : ''}`} style={{ width: listWidth }}>
+                    <ul className={`shrink-0 overflow-auto flex flex-col ${checked.length ? 'selecting' : ''}${older}`} style={{ width: listWidth }}>
                       {selectionBar && <li className="sticky top-0 z-20">{selectionBar}</li>}
                       {cards.map((item, at) => (
                         <li key={item.id} className="row relative border-b border-(--line)/60" onMouseEnter={(e) => sweepOver(e, item.id)}>

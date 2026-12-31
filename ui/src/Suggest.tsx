@@ -24,13 +24,16 @@ export const lastWord = (query: string) => (/(?:^|\s)([^\s"-][^\s]*)$/.exec(quer
 
 export const complete = (query: string, word: string) => query.replace(/([^\s]*)$/, word) + ' ';
 
-/** Words from the user's own files that complete what is being typed. */
-export function useSuggestions(query: string): string[] {
+/**
+ * Words from the user's own files that complete what is being typed. They are asked for once typing
+ * settles; until then only those that still fit what is in the box are offered.
+ */
+export function useSuggestions(query: string, settled: string): string[] {
   const [words, setWords] = useState<string[]>([]);
-  const prefix = lastWord(query);
+  const prefix = lastWord(settled);
   useEffect(() => {
     let stale = false;
-    if (prefix.length < 2 || query.endsWith(' ')) {
+    if (prefix.length < 2 || settled.endsWith(' ')) {
       setWords([]);
       return;
     }
@@ -40,8 +43,10 @@ export function useSuggestions(query: string): string[] {
     return () => {
       stale = true;
     };
-  }, [prefix, query]);
-  return words;
+  }, [prefix, settled]);
+  if (query === settled) return words;
+  const typed = lastWord(query);
+  return typed ? words.filter((w) => w.toLowerCase().startsWith(typed)) : [];
 }
 
 /** The searches the list offers: recent ones when the box is empty, otherwise the query with a word completed. */
