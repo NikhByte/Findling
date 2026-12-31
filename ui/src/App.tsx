@@ -1035,7 +1035,7 @@ export default function App() {
                 this file: {status.secs} s (skipped after {status.limit_secs} s)
               </span>
             )}
-            {status.slow_skipped > 0 && <span className="whitespace-nowrap">{status.slow_skipped} skipped as too slow</span>}
+            {status.slow_skipped > 0 && <span className="whitespace-nowrap">{status.slow_skipped} too slow to read in full</span>}
           </>
         ) : (
           <span>

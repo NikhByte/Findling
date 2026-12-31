@@ -1,8 +1,10 @@
 //! Turns one file into searchable text, line positions and a thumbnail.
 
+use std::cell::RefCell;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -112,6 +114,39 @@ pub struct Extracted {
     /// One entry per page for PDFs, a single one for images, none for text files.
     pub pages: Vec<Vec<TextLine>>,
     pub thumb: Option<Vec<u8>>,
+}
+
+/// What a reader passes on besides its result, so that it is not lost when the file takes too long.
+#[derive(Debug, Default)]
+pub struct Handover {
+    /// The pages as far as they are read, and the small picture. The text is put together when it is taken.
+    pub so_far: Option<Extracted>,
+}
+
+impl Handover {
+    pub fn take(&mut self) -> Option<Extracted> {
+        self.so_far.take().map(|mut read| {
+            read.body = join(&read.pages);
+            read
+        })
+    }
+}
+
+thread_local! {
+    static HANDOVER: RefCell<Option<Arc<Mutex<Handover>>>> = const { RefCell::new(None) };
+}
+
+/// Ties the place for unfinished work to the current thread.
+pub fn hand_over_to(place: Arc<Mutex<Handover>>) {
+    HANDOVER.with(|h| *h.borrow_mut() = Some(place));
+}
+
+pub(crate) fn hand_over(change: impl FnOnce(&mut Handover)) {
+    HANDOVER.with(|h| {
+        if let Some(place) = h.borrow().as_ref() {
+            change(&mut place.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+    });
 }
 
 pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> {
@@ -244,23 +279,37 @@ fn extract_pdf(path: &Path, read: Option<impl Fn(RgbImage) -> Result<Vec<TextLin
     let mut thumb = None;
     // How much of each page its pictures fill. Asked once, and only if some page has a little text.
     let mut pictures: Option<Vec<f32>> = None;
+    // The typed text of every page is known now, long before the scanned ones are recognised.
+    hand_over(|h| h.so_far = Some(Extracted { pages: pages.clone(), ..Extracted::default() }));
     for (i, lines) in pages.iter_mut().enumerate() {
         if crate::ocr::cancelled() {
             bail!("reading took too long");
         }
         if i == 0 {
             thumb = Some(thumbnail(&DynamicImage::ImageRgb8(render_page(path, 1, 40)?.to_rgb8()))?);
+            hand_over(|h| {
+                if let Some(so_far) = &mut h.so_far {
+                    so_far.thumb.clone_from(&thumb);
+                }
+            });
         }
-        let Some(read) = &read else { continue };
         let scanned = lines.iter().map(|l| l.text.len()).sum::<usize>() < SCAN_THRESHOLD;
         if !scanned && !(little_text(lines) && pictures.get_or_insert_with(|| picture_cover(path, &sizes))[i] >= PICTURE_COVER) {
             continue;
         }
+        let Some(read) = &read else { continue };
         let found = read(render_page(path, i + 1, 150)?.to_rgb8())?;
-        if !scanned {
-            add_read(lines, found);
-        } else if !found.is_empty() {
-            *lines = found;
+        if !found.is_empty() {
+            if scanned {
+                *lines = found;
+            } else {
+                add_read(lines, found);
+            }
+            hand_over(|h| {
+                if let Some(page) = h.so_far.as_mut().and_then(|s| s.pages.get_mut(i)) {
+                    page.clone_from(lines);
+                }
+            });
         }
     }
     Ok(Extracted { body: join(&pages), pages, thumb })

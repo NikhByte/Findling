@@ -280,7 +280,7 @@ export function Settings({ overview, version, onClose, onSetting, onAutostart, o
           </div>
           {unreadable && [
             { title: 'Could not be read', hint: 'These may be damaged, empty or locked with a password. They are tried again each time Findling starts.', paths: unreadable.failed },
-            { title: 'Skipped as too slow', hint: '“Read everything again” above gives these one more try.', paths: unreadable.slow },
+            { title: 'Too slow to read in full', hint: '“Read everything again” above gives these one more try.', paths: unreadable.slow },
           ].filter((list) => list.paths.length > 0).map((list) => (
             <div key={list.title} className="space-y-1">
               <h3 className="font-semibold">{list.title}</h3>

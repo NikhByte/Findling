@@ -1098,6 +1098,34 @@ fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start()
     assert_eq!(index.counts().unwrap().failed, 0, "the broken file was read again, and this time it worked");
 }
 
+/// A long scan is not lost at the time limit: what was read is kept, and the file is not read over and over.
+#[test]
+fn a_file_that_is_too_slow_keeps_what_was_read_of_it() {
+    let (_tmp, docs, mut index) = setup();
+    let path = docs.join("scan.pdf");
+    fs::write(&path, tiny_pdf("x")).unwrap();
+    let mut late = Vec::new();
+    let (data, failed) = read_within(Duration::from_millis(300), &mut late, || {
+        let line = TextLine { text: "gooseberry".into(), x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.2 };
+        extract::hand_over(|h| h.so_far = Some(extract::Extracted { pages: vec![vec![], vec![line]], ..Default::default() }));
+        while !ocr::cancelled() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        anyhow::bail!("stopped")
+    });
+    assert_eq!(failed, FAILED_SLOW);
+    wait_for_late(&mut late, Duration::from_secs(5));
+    let meta = fs::metadata(&path).unwrap();
+    let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
+    let item = Pending { path: path.to_str().unwrap().into(), kind: Kind::Pdf, mtime, size: meta.len() as i64, old: None, partial: 0 };
+    index.store(&item, &data, failed, None).unwrap();
+    let hit = &index.search("gooseberry", 5).unwrap()[0];
+    assert_eq!(index.file(hit.id).unwrap().pages.len(), 2, "the page numbers stay right");
+    assert_eq!((index.counts().unwrap().slow, index.slow_count().unwrap()), (1, 1));
+    index.retry_failed().unwrap();
+    assert_eq!(refresh(&mut index).unchanged, 1);
+}
+
 fn number(index: &Index, sql: &str) -> i64 {
     index.db.query_row(sql, [], |r| r.get(0)).unwrap()
 }

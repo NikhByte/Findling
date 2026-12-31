@@ -17,7 +17,7 @@ pub mod query;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -369,7 +369,7 @@ pub struct Index {
 pub const READ_LIMIT: Duration = Duration::from_secs(60);
 
 /// Marks in the `failed` column: 1 could not be read (tried again at each start), 2 took too long (left alone
-/// until the file changes).
+/// until the file changes, with what was read of it in time).
 const FAILED_READ: i64 = 1;
 const FAILED_SLOW: i64 = 2;
 /// Marks in the `partial` column; 0 is a file read as usual. A picture stored without its text, and a file
@@ -405,6 +405,27 @@ fn run_within<T: Send + 'static>(
             None
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(Box::new("the reading thread stopped"))),
+    }
+}
+
+/// Reads one file within `limit` and says how it went, as the `failed` column has it. Of a file that is too slow,
+/// what was read so far is kept.
+fn read_within(
+    limit: Duration,
+    late: &mut Vec<JoinHandle<()>>,
+    work: impl FnOnce() -> Result<extract::Extracted> + Send + 'static,
+) -> (extract::Extracted, i64) {
+    let place = Arc::new(Mutex::new(extract::Handover::default()));
+    let theirs = place.clone();
+    let outcome = run_within(limit, late, move |cancel| {
+        ocr::set_cancel(Some(cancel));
+        extract::hand_over_to(theirs);
+        work()
+    });
+    match outcome {
+        Some(Ok(Ok(data))) => (data, 0),
+        None => (place.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default(), FAILED_SLOW),
+        _ => (extract::Extracted::default(), FAILED_READ),
     }
 }
 
@@ -1046,22 +1067,17 @@ impl Index {
                         // Reading happens on its own thread, so a file that never ends can be walked away from.
                         wait_for_late(&mut late, Duration::from_secs(30));
                         let (path, kind, partial, engine) = (item.path.clone(), item.kind, item.partial, ocr.cloned());
-                        let outcome = run_within(self.read_limit, &mut late, move |cancel| {
-                            ocr::set_cancel(Some(cancel));
+                        let (data, failed) = read_within(self.read_limit, &mut late, move || {
                             if partial == PICTURE_ONLY {
                                 extract::picture(Path::new(&path))
                             } else {
                                 extract::extract(Path::new(&path), kind, engine.as_deref())
                             }
                         });
-                        match outcome {
-                            Some(Ok(Ok(data))) => (data, 0),
-                            None => {
-                                report.slow += 1;
-                                (extract::Extracted::default(), FAILED_SLOW)
-                            }
-                            _ => (extract::Extracted::default(), FAILED_READ),
+                        if failed == FAILED_SLOW {
+                            report.slow += 1;
                         }
+                        (data, failed)
                     }
                 }
             };

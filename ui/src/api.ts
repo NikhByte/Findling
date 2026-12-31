@@ -110,7 +110,7 @@ export const pausedText = (s: Status) =>
         ? 'Reading is paused while on battery. Plug in, or turn off "Pause reading on battery" in Settings.'
         : 'Reading is paused';
 
-export const slowNote = (n: number) => (n > 0 ? ` · ${n} skipped as too slow` : '');
+export const slowNote = (n: number) => (n > 0 ? ` · ${n} too slow to read in full` : '');
 
 export const bytes = (n: number) =>
   n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
