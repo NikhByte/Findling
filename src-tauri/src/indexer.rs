@@ -371,7 +371,12 @@ impl Indexer {
                         report
                     } else if !batch.is_empty() {
                         // Its counts of skipped files cover these paths only, so the stored totals are left alone.
-                        index.refresh_paths(&batch, engine.as_ref(), &mut progress)?
+                        let report = index.refresh_paths(&batch, engine.as_ref(), &mut progress)?;
+                        if report.look_again {
+                            // Like lost events: a full look soon, but not one right after another.
+                            changes.lock().unwrap().lost = true;
+                        }
+                        report
                     } else {
                         Default::default()
                     };
@@ -485,10 +490,11 @@ impl Indexer {
                     continue;
                 }
                 // Held, though not yet seen as paused: wait for the switch to be looked at again.
-                if stopped.get() && worker.hold.load(Ordering::SeqCst) {
-                    if matches!(woken.recv_timeout(Duration::from_secs(1)), Err(RecvTimeoutError::Disconnected)) {
-                        break;
-                    }
+                if stopped.get()
+                    && worker.hold.load(Ordering::SeqCst)
+                    && matches!(woken.recv_timeout(Duration::from_secs(1)), Err(RecvTimeoutError::Disconnected))
+                {
+                    break;
                 }
             }
         });
