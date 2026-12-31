@@ -93,7 +93,7 @@ impl Category {
 
 fn amount() -> &'static Regex {
     static AMOUNT: OnceLock<Regex> = OnceLock::new();
-    AMOUNT.get_or_init(|| Regex::new(r"(?:₹|\$|€|£|rs\.?|inr|usd)\s?\d|\b\d[\d,]*\.\d{2}\b").unwrap())
+    AMOUNT.get_or_init(|| Regex::new(r"(?:₹|\$|€|£|\b(?:rs\.?|inr|usd))\s?\d|\b\d[\d,]*\.\d{2}\b").unwrap())
 }
 
 /// Whether `word` is in `text` as a word of its own, not as a part of a longer one.

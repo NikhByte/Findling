@@ -2100,3 +2100,18 @@ fn an_older_index_can_be_opened_by_several_at_once() {
         }
     }
 }
+
+#[test]
+fn ordinary_words_are_not_read_as_amounts_or_references() {
+    let of = |text: &str, kind: &str| -> Vec<String> { info::find(text).into_iter().filter(|f| f.kind == kind).map(|f| f.value).collect() };
+    assert_eq!(of("open for hours 7 to 9, members 12, offers 50", "amount"), Vec::<String>::new());
+    assert_eq!(of("Rs 7, rs.500, INR1,200 and US$5", "amount"), ["Rs 7", "rs.500", "INR1,200", "$5"]);
+    for text in ["refund12345 was sent", "reorder567890", "ordered123456", "tickets-2024-final", "references 2024"] {
+        assert_eq!(of(text, "reference"), Vec::<String>::new(), "{text}");
+    }
+    for text in ["ref AB12345", "Ref#AB12345", "Ref: AB12345", "order id AB12345", "OrderID: AB12345", "Order no. AB12345", "order number AB12345"] {
+        assert_eq!(of(text, "reference"), ["AB12345"], "{text}");
+    }
+    assert_eq!(of("PNR4521367890 and Invoice No.20261234", "reference"), ["4521367890", "20261234"]);
+    assert!(!category::Category::Receipt.fits("name\ninvoice total paid, hours 7"));
+}
