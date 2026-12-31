@@ -160,6 +160,25 @@ impl Away {
     }
 }
 
+/// For a limited look, which keeps no notes of its own: whether a missing file may be missing only because its drive
+/// or share is, so that a full look has to judge it. Changes nothing.
+pub(crate) fn unsure(index: &Index, roots: &[String], file: &Path) -> Result<bool> {
+    let mounts: Vec<Mount> = index.setting(MOUNTS)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if mounts.iter().any(|(m, _)| file.starts_with(m) && look(m) != Shows::Something) {
+        return Ok(true);
+    }
+    let Some(dir) = file.ancestors().skip(1).find(|d| d.is_dir()) else { return Ok(true) };
+    Ok(match look(dir) {
+        Shows::Something => false,
+        Shows::Unreadable => true,
+        // An added folder that is gone or empty, or an emptied one that held many files.
+        Shows::Nothing => {
+            let inside = roots.iter().any(|r| dir.starts_with(r) && dir != Path::new(r));
+            !inside || index.count_below(dir)? >= MANY
+        }
+    })
+}
+
 impl Index {
     /// How many indexed files lie inside a folder.
     fn count_below(&self, dir: &Path) -> Result<i64> {
@@ -304,6 +323,77 @@ mod tests {
         // Taking the link away takes its files with it.
         fs::remove_file(&link).unwrap();
         assert_eq!(removed(&mut index), 2);
+    }
+
+    fn limited(index: &mut Index, path: &Path) -> crate::IndexReport {
+        index.refresh_paths(&[path.to_path_buf()], None, &mut |_, _, _, _| true).unwrap()
+    }
+
+    #[test]
+    fn a_limited_look_forgets_nothing_when_a_folder_shows_nothing() {
+        for sub in ["", "share"] {
+            let (_tmp, docs, mut index) = setup();
+            fs::write(docs.join("beside.txt"), "ibis").unwrap();
+            if sub.is_empty() {
+                fs::remove_file(docs.join("beside.txt")).unwrap();
+            }
+            // Without the slash that joining nothing leaves.
+            let dir: PathBuf = docs.join(sub).components().collect();
+            fill(&dir, MANY);
+            removed(&mut index);
+            empty(&dir);
+            for path in [dir.clone(), dir.join("0.txt"), docs.clone()] {
+                let report = limited(&mut index, &path);
+                assert_eq!(report.removed, 0, "{sub:?}");
+                assert!(report.look_again);
+            }
+        }
+        // The added folder itself is gone, or only few files were in it.
+        let (_tmp, docs, mut index) = setup();
+        fill(&docs, 2);
+        removed(&mut index);
+        empty(&docs);
+        assert_eq!(limited(&mut index, &docs.join("0.txt")).removed, 0);
+        fs::remove_dir(&docs).unwrap();
+        assert_eq!(limited(&mut index, &docs).removed, 0);
+        assert_eq!(index.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn limited_looks_leave_the_notes_of_full_ones_alone() {
+        let (_tmp, docs, mut index) = setup();
+        fs::write(docs.join("beside.txt"), "ibis").unwrap();
+        fill(&docs.join("share"), MANY);
+        fill(&docs.join("usb"), 2);
+        removed(&mut index);
+        was_mounted(&index, &docs.join("usb"));
+        empty(&docs.join("share"));
+        fs::remove_dir_all(docs.join("usb")).unwrap();
+        assert_eq!(removed(&mut index), 0);
+        let notes = |index: &Index| (index.setting(MOUNTS).unwrap(), index.setting(EMPTY_SINCE).unwrap());
+        let before = notes(&index);
+        // Also one that sees neither folder.
+        for path in ["beside.txt", "share", "usb", "usb/0.txt"] {
+            assert_eq!(limited(&mut index, &docs.join(path)).removed, 0, "{path}");
+        }
+        assert_eq!(notes(&index), before);
+        an_hour_passes(&index);
+        assert_eq!(removed(&mut index), MANY as usize);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_limited_look_keeps_what_is_behind_an_emptied_link() {
+        let (tmp, docs, mut index) = setup();
+        let target = tmp.path().canonicalize().unwrap().join("drive");
+        fill(&target, 2);
+        fs::create_dir(docs.join("folder")).unwrap();
+        fs::write(docs.join("folder/beside.txt"), "ibis").unwrap();
+        std::os::unix::fs::symlink(&target, docs.join("folder/nas")).unwrap();
+        removed(&mut index);
+        empty(&target);
+        assert_eq!(limited(&mut index, &docs.join("folder")).removed, 0);
+        assert_eq!(limited(&mut index, &docs.join("folder/nas/0.txt")).removed, 0);
     }
 
     #[test]

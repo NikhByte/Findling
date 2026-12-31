@@ -8,7 +8,7 @@ use anyhow::Result;
 use walkdir::WalkDir;
 
 use crate::extract::{self, Kind};
-use crate::{dir_is_skipped, is_skipped, Index, SKIPPED_DIRS};
+use crate::{dir_is_skipped, is_skipped, Index, Wanted, SKIPPED_DIRS};
 
 /// The setting that keeps the project folders left out at the last look.
 const SKIPPED_SETTING: &str = "skipped_project_paths";
@@ -118,6 +118,10 @@ pub(crate) struct Rules {
     pub(crate) followed: Vec<(PathBuf, PathBuf)>,
     /// The project folders left out.
     pub(crate) skipped: BTreeSet<String>,
+    /// Set for a limited look: the walk goes only down to these paths and follows no links.
+    pub(crate) only: Option<Wanted>,
+    /// A limited look came across a link.
+    pub(crate) met_link: bool,
 }
 
 impl Rules {
@@ -136,6 +140,8 @@ impl Rules {
             linked_files: HashSet::new(),
             followed: Vec::new(),
             skipped: BTreeSet::new(),
+            only: None,
+            met_link: false,
         }
     }
 
@@ -181,6 +187,10 @@ impl Rules {
         let real_root = Path::new(root).canonicalize().unwrap_or_else(|_| root.into());
         let (mut files, mut dirs, mut file_links) = (Vec::new(), VecDeque::new(), Vec::new());
         let mut links = self.walk(Path::new(root), None, &mut files);
+        if self.only.is_some() {
+            self.met_link |= !links.is_empty();
+            return files;
+        }
         loop {
             // In a fixed order, so the same one of two links wins every time.
             links.sort();
@@ -229,6 +239,12 @@ impl Rules {
             let path = entry.path();
             // A linked folder is a folder, though its own entry says link.
             let is_dir = entry.file_type().is_dir() || (entry.depth() == 0 && path.is_dir());
+            if self.only.as_ref().is_some_and(|w| !w.leads_to(path)) {
+                if entry.file_type().is_dir() {
+                    walk.skip_current_dir();
+                }
+                continue;
+            }
             // The added folder itself was asked for, whatever it is called.
             if entry.depth() > 0 || target.is_some() {
                 let real = target.filter(|_| is_dir).map(|t| t.join(path.strip_prefix(start).unwrap_or(path)));

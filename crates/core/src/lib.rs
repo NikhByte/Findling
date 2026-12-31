@@ -15,7 +15,7 @@ pub mod office;
 pub mod query;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -178,6 +178,8 @@ fn count_change(db: &Connection) -> Result<()> {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
+    /// A limited look met a linked folder, so only a full one brings the index up to date.
+    pub look_again: bool,
     pub added: usize,
     pub updated: usize,
     pub unchanged: usize,
@@ -488,6 +490,27 @@ struct Pending {
     old: Option<i64>,
     /// How much of the file is read; see the `partial` column.
     partial: i64,
+}
+
+/// The paths a limited look is about.
+pub(crate) struct Wanted {
+    targets: HashSet<PathBuf>,
+    /// The folders above them, which the walk has to pass through.
+    above: HashSet<PathBuf>,
+}
+
+impl Wanted {
+    /// Paths outside every added folder are left out.
+    fn new(paths: &[PathBuf], roots: &[String]) -> Self {
+        let targets: HashSet<PathBuf> =
+            paths.iter().filter(|p| roots.iter().any(|r| p.starts_with(r))).cloned().collect();
+        let above = targets.iter().flat_map(|p| p.ancestors().skip(1)).map(Path::to_path_buf).collect();
+        Self { targets, above }
+    }
+
+    pub(crate) fn leads_to(&self, path: &Path) -> bool {
+        self.above.contains(path) || path.ancestors().any(|a| self.targets.contains(a))
+    }
 }
 
 impl Index {
@@ -936,29 +959,50 @@ impl Index {
         ocr: Option<&Arc<Ocr>>,
         progress: &mut dyn FnMut(usize, usize, &str, usize) -> bool,
     ) -> Result<IndexReport> {
+        self.refresh_only(None, ocr, progress)
+    }
+
+    /// Like `refresh`, but only for these files and folders, as told by the folder watcher. One that is gone is
+    /// forgotten with all below it. The counts of skipped files in the report cover these paths only. Linked
+    /// folders are left to a full look, which the report then asks for.
+    pub fn refresh_paths(
+        &mut self,
+        paths: &[PathBuf],
+        ocr: Option<&Arc<Ocr>>,
+        progress: &mut dyn FnMut(usize, usize, &str, usize) -> bool,
+    ) -> Result<IndexReport> {
+        self.refresh_only(Some(paths), ocr, progress)
+    }
+
+    fn refresh_only(
+        &mut self,
+        only: Option<&[PathBuf]>,
+        ocr: Option<&Arc<Ocr>>,
+        progress: &mut dyn FnMut(usize, usize, &str, usize) -> bool,
+    ) -> Result<IndexReport> {
         let mut report = IndexReport::default();
         let roots = self.roots()?;
         let mut pending = Vec::new();
-        let mut known: HashMap<String, (i64, i64, i64)> = self
-            .db
-            .prepare("SELECT path, id, mtime, size FROM files")?
-            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
-            .collect::<rusqlite::Result<_>>()?;
-
-        // Files not read in full, with their `partial` and `failed` marks.
-        let short: HashMap<i64, (i64, i64)> = self
-            .db
-            .prepare("SELECT id, partial, failed FROM files WHERE partial != 0")?
-            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<rusqlite::Result<_>>()?;
-
         let excluded = self.excluded()?;
         // Folders can sit inside other added folders, so the same file may be reached twice.
         let mut visited: HashSet<String> = HashSet::new();
         let include_code = self.setting("include_code")?.as_deref() == Some("true");
         let all_pictures = self.setting("photos")?.as_deref() == Some("all");
         let mut rules = folders::Rules::new(&roots, excluded, self.included_projects()?, include_code);
+        if let Some(paths) = only {
+            // What lies behind a link is indexed under a name that only a full look can choose.
+            let mut wanted = Wanted::new(paths, &roots);
+            let before = wanted.targets.len();
+            wanted.targets.retain(|p| !rules.through_link(p));
+            report.look_again = wanted.targets.len() < before;
+            rules.only = Some(wanted);
+        }
+        let mut known = self.known(rules.only.as_ref())?;
+        let short = self.short(rules.only.as_ref().map(|_| &known))?;
         for root in &roots {
+            if rules.only.as_ref().is_some_and(|w| !w.leads_to(Path::new(root))) {
+                continue;
+            }
             for file in rules.files(root) {
                 let asked = added_itself(&roots, &file);
                 if !include_code && !asked && extract::is_code(&file) {
@@ -1015,7 +1059,11 @@ impl Index {
         }
 
         report.skipped_projects = rules.skipped.len();
-        self.set_skipped_projects(&rules.skipped.iter().cloned().collect::<Vec<_>>())?;
+        report.look_again |= rules.met_link;
+        // A limited look has not seen every folder.
+        if only.is_none() {
+            self.set_skipped_projects(&rules.skipped.iter().cloned().collect::<Vec<_>>())?;
+        }
 
         let mut skipped_dirs: HashMap<PathBuf, bool> = HashMap::new();
         let mut in_skipped_dir = |file: &Path| -> bool {
@@ -1031,7 +1079,11 @@ impl Index {
         // Drop what is gone. A missing root or the target of a link (say, an unplugged drive) keeps its entries, and
         // `away` tells other drives and shares that dropped out from files that were deleted.
         let absent: Vec<&String> = roots.iter().filter(|r| !Path::new(r).exists()).collect();
-        let mut away = away::Away::new(self, &roots, &rules.followed)?;
+        // Only a full look has walked every folder, so only it may note which drives and shares are away.
+        let mut away = match only {
+            None => Some(away::Away::new(self, &roots, &rules.followed)?),
+            Some(_) => None,
+        };
         let mut gone = Vec::new();
         for (path, (id, _, _)) in &known {
             let file = Path::new(path);
@@ -1042,16 +1094,31 @@ impl Index {
                 && ((!include_code && (extract::is_code(file) || rules.in_project(file)))
                     || in_skipped_dir(file)
                     // A file that is missing behind a link is for `away` to judge.
-                    || (rules.through_link(file) && file.exists()));
+                    // A limited look follows no links, so it cannot tell what they still reach.
+                    || (only.is_none() && rules.through_link(file) && file.exists()));
             if kept_for_later {
                 continue;
             }
-            if orphan || ruled_out || (matches!(file.try_exists(), Ok(false)) && !away.keeps(self, file)?) {
+            let forget = orphan
+                || ruled_out
+                || (matches!(file.try_exists(), Ok(false))
+                    && match &mut away {
+                        Some(away) => !away.keeps(self, file)?,
+                        // A limited look forgets only what is plainly deleted, and asks for a full one otherwise.
+                        None => {
+                            let unsure = rules.through_link(file) || away::unsure(self, &roots, file)?;
+                            report.look_again |= unsure;
+                            !unsure
+                        }
+                    });
+            if forget {
                 gone.push(*id);
             }
         }
         self.delete(&gone)?;
-        away.save(self)?;
+        if let Some(away) = away {
+            away.save(self)?;
+        }
         report.removed = gone.len();
 
         // Cheap files first so search is useful at once, then screenshots before photos, newest first.
@@ -1116,6 +1183,49 @@ impl Index {
             }
         }
         Ok(report)
+    }
+
+    /// What the index holds: everything, or only the wanted paths and all below them.
+    fn known(&self, wanted: Option<&Wanted>) -> Result<HashMap<String, (i64, i64, i64)>> {
+        let row = |r: &rusqlite::Row| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)));
+        let Some(wanted) = wanted else {
+            let mut all = self.db.prepare("SELECT path, id, mtime, size FROM files")?;
+            let rows = all.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
+            return Ok(rows);
+        };
+        // Two simple look-ups, so that each uses the index on the path.
+        let mut some = self.db.prepare(
+            "SELECT path, id, mtime, size FROM files WHERE path = ?1
+             UNION ALL SELECT path, id, mtime, size FROM files WHERE path >= ?2 AND path < ?3",
+        )?;
+        let mut known = HashMap::new();
+        for path in wanted.targets.iter().filter_map(|p| p.to_str()) {
+            let after = (MAIN_SEPARATOR as u8 + 1) as char;
+            let bounds = params![path, format!("{path}{MAIN_SEPARATOR}"), format!("{path}{after}")];
+            for found in some.query_map(bounds, row)? {
+                let (path, entry) = found?;
+                known.insert(path, entry);
+            }
+        }
+        Ok(known)
+    }
+
+    /// Files not read in full, with their `partial` and `failed` marks: all of them, or those among `known`.
+    fn short(&self, known: Option<&HashMap<String, (i64, i64, i64)>>) -> Result<HashMap<i64, (i64, i64)>> {
+        let row = |r: &rusqlite::Row| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)));
+        let Some(known) = known else {
+            let mut all = self.db.prepare("SELECT id, partial, failed FROM files WHERE partial != 0")?;
+            let rows = all.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
+            return Ok(rows);
+        };
+        let mut one = self.db.prepare("SELECT id, partial, failed FROM files WHERE id = ?1 AND partial != 0")?;
+        let mut short = HashMap::new();
+        for (id, _, _) in known.values() {
+            if let Some((id, marks)) = one.query_row([id], row).optional()? {
+                short.insert(id, marks);
+            }
+        }
+        Ok(short)
     }
 
     fn store(&mut self, item: &Pending, data: &extract::Extracted, failed: i64, hash: Option<&str>) -> Result<()> {

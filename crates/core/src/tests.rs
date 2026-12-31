@@ -1900,3 +1900,104 @@ fn replaced_files_are_noticed_when_the_total_stays_the_same() {
     index.clear().unwrap();
     assert!(changed(&index), "emptied");
 }
+
+fn refresh_paths(index: &mut Index, paths: &[PathBuf]) -> IndexReport {
+    index.refresh_paths(paths, None, &mut |_, _, _, _| true).unwrap()
+}
+
+#[test]
+fn a_limited_look_follows_new_changed_removed_and_renamed_files() {
+    let (_tmp, docs, mut index) = setup();
+    let docs = docs.canonicalize().unwrap();
+    fs::create_dir(docs.join("sub")).unwrap();
+    fs::create_dir(docs.join("sub-2")).unwrap();
+    fs::write(docs.join("old.txt"), "apple\n").unwrap();
+    fs::write(docs.join("gone.txt"), "banana\n").unwrap();
+    fs::write(docs.join("sub/in.txt"), "cherry\n").unwrap();
+    fs::write(docs.join("sub-2/beside.txt"), "damson\n").unwrap();
+    refresh(&mut index);
+
+    fs::write(docs.join("new.txt"), "elder\n").unwrap();
+    fs::write(docs.join("unseen.txt"), "fig\n").unwrap();
+    fs::write(docs.join("old.txt"), "grape and more\n").unwrap();
+    fs::remove_file(docs.join("gone.txt")).unwrap();
+    // Changes nobody told about stay as they were, including a removal.
+    fs::remove_file(docs.join("sub-2/beside.txt")).unwrap();
+    let report = refresh_paths(&mut index, &[docs.join("new.txt"), docs.join("old.txt"), docs.join("gone.txt")]);
+    assert_eq!((report.added, report.updated, report.removed, report.unchanged), (1, 1, 1, 0));
+    assert_eq!(names(&index, "elder"), ["new.txt"]);
+    assert_eq!(names(&index, "grape"), ["old.txt"]);
+    assert!(names(&index, "banana").is_empty());
+    assert!(names(&index, "fig").is_empty());
+    assert_eq!(names(&index, "damson"), ["beside.txt"]);
+
+    fs::rename(docs.join("new.txt"), docs.join("renamed.txt")).unwrap();
+    refresh_paths(&mut index, &[docs.join("new.txt"), docs.join("renamed.txt")]);
+    assert_eq!(names(&index, "elder"), ["renamed.txt"]);
+
+    // A whole folder that is gone takes its files along, but not those of a folder with a similar name.
+    fs::remove_dir_all(docs.join("sub")).unwrap();
+    assert_eq!(refresh_paths(&mut index, &[docs.join("sub")]).removed, 1);
+    assert_eq!(names(&index, "damson"), ["beside.txt"]);
+
+    // A folder is walked.
+    fs::create_dir_all(docs.join("moved/deep")).unwrap();
+    fs::write(docs.join("moved/deep/kiwi.txt"), "kiwi\n").unwrap();
+    assert_eq!(refresh_paths(&mut index, &[docs.join("moved")]).added, 1);
+}
+
+#[test]
+fn a_limited_look_keeps_to_the_same_rules() {
+    let (tmp, docs, mut index) = setup();
+    let docs = docs.canonicalize().unwrap();
+    let outside = tmp.path().canonicalize().unwrap().join("outside.txt");
+    fs::write(&outside, "mango\n").unwrap();
+    for dir in [".hidden", "node_modules", "code", "private"] {
+        fs::create_dir(docs.join(dir)).unwrap();
+        fs::write(docs.join(dir).join("note.txt"), "mango\n").unwrap();
+    }
+    fs::write(docs.join("code/Cargo.toml"), "").unwrap();
+    fs::write(docs.join("code/main.rs"), "").unwrap();
+    fs::write(docs.join(".secret.txt"), "mango\n").unwrap();
+    index.set_excluded(docs.join("private").to_str().unwrap(), true).unwrap();
+    refresh(&mut index);
+    let skipped = index.skipped_project_paths().unwrap();
+
+    let paths: Vec<PathBuf> = [".hidden/note.txt", "node_modules/note.txt", "code/note.txt", "private/note.txt", "private", ".secret.txt"]
+        .iter()
+        .map(|p| docs.join(p))
+        .chain([outside])
+        .collect();
+    assert_eq!(refresh_paths(&mut index, &paths).added, 0);
+    assert!(names(&index, "mango").is_empty());
+    // The list of skipped projects is not replaced by what a limited look saw.
+    fs::write(docs.join("a.txt"), "x\n").unwrap();
+    refresh_paths(&mut index, &[docs.join("a.txt")]);
+    assert_eq!(index.skipped_project_paths().unwrap(), skipped);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_limited_look_leaves_linked_folders_to_a_full_one() {
+    let (tmp, docs, mut index) = setup();
+    let docs = docs.canonicalize().unwrap();
+    let outside = tmp.path().canonicalize().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("a.txt"), "plum\n").unwrap();
+    fs::create_dir(docs.join("folder")).unwrap();
+    std::os::unix::fs::symlink(&outside, docs.join("folder/link")).unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "plum"), ["a.txt"]);
+
+    fs::write(outside.join("b.txt"), "quince\n").unwrap();
+    for path in ["folder/link/b.txt", "folder"] {
+        let report = refresh_paths(&mut index, &[docs.join(path)]);
+        assert!(report.look_again, "{path}");
+        assert_eq!((report.added, report.removed), (0, 0), "{path}");
+    }
+    assert_eq!(names(&index, "plum"), ["a.txt"]);
+
+    // A removed link takes its files along at once.
+    fs::remove_file(docs.join("folder/link")).unwrap();
+    assert_eq!(refresh_paths(&mut index, &[docs.join("folder/link")]).removed, 1);
+}
