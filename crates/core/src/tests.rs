@@ -524,6 +524,27 @@ fn reads_the_numbers_in_excel_cells_next_to_their_words() {
     assert_eq!(body.trim_end(), "Widget 48250 0.1\nGadget 96500 overdue\nSprocket 1250\nUnused");
 }
 
+/// A small file can unpack to gigabytes. Parts past the limit for the whole document are not read.
+#[test]
+fn a_document_that_unpacks_to_too_much_is_read_only_so_far() {
+    let (_tmp, docs, _index) = setup();
+    let filler = " ".repeat(30 * 1024 * 1024);
+    let part = format!("<w:p><w:t>early</w:t></w:p>{filler}");
+    let mut parts: Vec<(String, &str)> = (1..=10).map(|i| (format!("word/footer{i}.xml"), part.as_str())).collect();
+    parts.push(("word/header99.xml".into(), "<w:t>toolate</w:t>"));
+    // The parts are read in the order of their names, so the header comes last.
+    let parts: Vec<(&str, &str)> = parts.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+    fs::write(docs.join("bomb.docx"), zip_of(&parts)).unwrap();
+    let text = office::read(&docs.join("bomb.docx")).unwrap();
+    assert!(text.contains("early") && !text.contains("toolate"));
+
+    // One long text used over and over is cut like any other text.
+    let strings = format!("<sst><si><t>{}</t></si></sst>", "x".repeat(1024 * 1024));
+    let cells = format!("<row>{}</row>", r#"<c t="s"><v>0</v></c>"#.repeat(5000));
+    fs::write(docs.join("repeat.xlsx"), zip_of(&[("xl/sharedStrings.xml", &strings), ("xl/worksheets/sheet1.xml", &cells)])).unwrap();
+    assert_eq!(office::read(&docs.join("repeat.xlsx")).unwrap().len(), 5 * 1024 * 1024);
+}
+
 #[test]
 fn reads_email_files_with_encoded_headers_and_multipart_bodies() {
     let (_tmp, docs, mut index) = setup();

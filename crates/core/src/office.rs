@@ -9,6 +9,8 @@ use zip::ZipArchive;
 pub const EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "odt", "ods", "odp", "epub"];
 /// One part of a document is never read past this size, whatever the file claims.
 const MAX_PART: u64 = 64 * 1024 * 1024;
+/// All parts together are unpacked no further than this, or a small crafted file could fill memory.
+const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
 /// A whole document's text is cut here, like a plain text file.
 const MAX_TEXT: usize = 5 * 1024 * 1024;
 
@@ -24,8 +26,11 @@ pub fn read(path: &Path) -> Result<String> {
     let mut names: Vec<String> = zip.file_names().filter_map(Result::ok).map(|n| n.into_owned()).collect();
     names.sort_by_key(|n| natural(n));
     let mut out = String::new();
-    let part = |zip: &mut ZipArchive<std::fs::File>, name: &str, rules: &Rules, out: &mut String| -> Result<()> {
-        text_of(&xml_of(zip, name)?, rules, out);
+    let mut left = MAX_UNPACKED;
+    let mut part = |zip: &mut ZipArchive<std::fs::File>, name: &str, rules: &Rules, out: &mut String| -> Result<()> {
+        if let Some(xml) = xml_of(zip, name, &mut left, out.len())? {
+            text_of(&xml, rules, out);
+        }
         Ok(())
     };
     match ext.as_str() {
@@ -40,14 +45,18 @@ pub fn read(path: &Path) -> Result<String> {
             // A cell holds only the number of its text in this list, so the list is read first.
             let mut strings = Strings::default();
             if names.iter().any(|n| n == "xl/sharedStrings.xml") {
-                strings.read(&xml_of(&mut zip, "xl/sharedStrings.xml")?);
+                if let Some(xml) = xml_of(&mut zip, "xl/sharedStrings.xml", &mut left, 0)? {
+                    strings.read(&xml);
+                }
             }
             for name in names.iter().filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml")) {
-                cells_of(&xml_of(&mut zip, name)?, &mut strings, &mut out);
+                if let Some(xml) = xml_of(&mut zip, name, &mut left, out.len())? {
+                    cells_of(&xml, &mut strings, &mut out);
+                }
             }
             // What no cell points at is still in the file.
             for i in 0..strings.ends.len() {
-                if !strings.used[i] {
+                if !strings.used[i] && out.len() < MAX_TEXT {
                     out.push_str(strings.get(i));
                     out.push('\n');
                 }
@@ -84,11 +93,33 @@ pub fn read(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-fn xml_of(zip: &mut ZipArchive<std::fs::File>, name: &str) -> Result<String> {
-    let mut xml = String::new();
-    zip.by_name(name)?.take(MAX_PART).read_to_string(&mut xml)?;
-    Ok(xml)
+/// One part, unpacked. None once there is all the text that is kept, or nothing left to unpack.
+fn xml_of(zip: &mut ZipArchive<std::fs::File>, name: &str, left: &mut u64, kept: usize) -> Result<Option<String>> {
+    if crate::ocr::cancelled() {
+        bail!("reading took too long");
+    }
+    if *left == 0 || kept >= MAX_TEXT {
+        return Ok(None);
+    }
+    let part = zip.by_name(name)?;
+    let limit = MAX_PART.min(*left);
+    // Room for all of it at once, or growing would take twice as much.
+    let mut bytes = Vec::with_capacity(part.size().min(limit) as usize + 1);
+    part.take(limit).read_to_end(&mut bytes)?;
+    *left -= bytes.len() as u64;
+    let xml = String::from_utf8(bytes).or_else(|e| {
+        let error = e.utf8_error();
+        let mut bytes = e.into_bytes();
+        // A part cut at the limit may end inside a letter.
+        if error.error_len().is_none() {
+            bytes.truncate(error.valid_up_to());
+        }
+        String::from_utf8(bytes)
+    })?;
+    Ok(Some(xml))
 }
+
+const MAX_STRINGS: usize = 1_000_000;
 
 /// The texts of a workbook, one after another, and where each ends.
 #[derive(Default)]
@@ -104,6 +135,10 @@ impl Strings {
         // What follows the last one is only the closing of the list.
         let Some(end) = xml.rfind("</si>") else { return };
         for item in xml[..end].split("</si>") {
+            // More than this could never all be shown, and the list itself would take much memory.
+            if self.text.len() >= MAX_TEXT || self.ends.len() >= MAX_STRINGS {
+                break;
+            }
             let start = self.text.len();
             text_of(item, &rules, &mut self.text);
             if self.text.len() > start && self.text.ends_with('\n') {
@@ -124,6 +159,9 @@ fn cells_of(xml: &str, strings: &mut Strings, out: &mut String) {
     let mut kind = "";
     let mut rest = xml;
     while let Some(open) = rest.find('<') {
+        if out.len() >= MAX_TEXT {
+            break;
+        }
         let tail = &rest[open..];
         let Some(close) = tail.find('>') else { break };
         let tag = &tail[1..close];
@@ -133,7 +171,7 @@ fn cells_of(xml: &str, strings: &mut Strings, out: &mut String) {
         match name.trim_end_matches('/') {
             "c" => kind = tag.split_once(" t=\"").and_then(|(_, t)| t.split('"').next()).unwrap_or(""),
             // Text written into the cell itself.
-            "t" if !tag.ends_with('/') => out.push_str(&unescape(value)),
+            "t" if !tag.ends_with('/') => out.push_str(&unescape(capped(value))),
             "v" if !tag.ends_with('/') => match kind {
                 "s" => {
                     if let Some(i) = value.trim().parse().ok().filter(|i| *i < strings.ends.len()) {
@@ -141,10 +179,10 @@ fn cells_of(xml: &str, strings: &mut Strings, out: &mut String) {
                         out.push_str(strings.get(i));
                     }
                 }
-                "str" | "d" => out.push_str(&unescape(value)),
+                "str" | "d" => out.push_str(&unescape(capped(value))),
                 // True, false and error marks say nothing to search for.
                 "b" | "e" => {}
-                _ => out.push_str(&number(value.trim())),
+                _ => out.push_str(&number(capped(value).trim())),
             },
             "/row" if !out.ends_with('\n') => {
                 // The gap after the last cell.
@@ -189,6 +227,11 @@ fn floor(text: &str, mut at: usize) -> usize {
     at
 }
 
+/// No single piece of text needs to be longer than all that is kept.
+fn capped(text: &str) -> &str {
+    &text[..floor(text, MAX_TEXT)]
+}
+
 struct Rules {
     /// Only text inside these tags counts. None means all text outside the skipped tags.
     only: Option<&'static [&'static str]>,
@@ -205,9 +248,12 @@ fn text_of(xml: &str, rules: &Rules, out: &mut String) {
     let mut skipping = 0usize;
     let mut rest = xml;
     while let Some(open) = rest.find('<') {
+        if out.len() >= MAX_TEXT {
+            return;
+        }
         let (before, tail) = rest.split_at(open);
         if skipping == 0 && (rules.only.is_none() || inside > 0) {
-            out.push_str(&unescape(before));
+            out.push_str(&unescape(capped(before)));
         }
         let Some(close) = tail.find('>') else { break };
         let tag = &tail[1..close];
@@ -235,7 +281,7 @@ fn text_of(xml: &str, rules: &Rules, out: &mut String) {
         }
     }
     if skipping == 0 && (rules.only.is_none() || inside > 0) {
-        out.push_str(&unescape(rest));
+        out.push_str(&unescape(capped(rest)));
     }
     if !out.ends_with('\n') {
         out.push('\n');
