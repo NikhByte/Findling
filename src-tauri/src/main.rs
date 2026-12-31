@@ -795,7 +795,7 @@ async fn diagnostics(app: tauri::AppHandle, indexer: State<'_, Indexer>) -> Repl
         setting("speed"),
         setting("pause_on_battery"),
         setting("include_code"),
-        if status.problem.as_deref().is_some_and(|p| p.starts_with("Images are skipped")) { "model missing" } else { "ready" },
+        if status.problem.as_deref().is_some_and(|p| p.starts_with("Words in pictures are not read")) { "model missing" } else { "ready" },
         if setting("photos") == "all" { "all pictures" } else { "screenshots only" },
         index.setting("skipped_photos").ok().flatten().unwrap_or_else(|| "0".into()),
         if status.meaning_ready { "installed" } else { "not installed" },

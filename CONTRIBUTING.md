@@ -57,7 +57,7 @@ runs at a time, and starting a second just shows the first.
 
 ### Text in pictures
 
-Everything else works without the recognition models; the app then says "Images are skipped" in red, which is fine. To work on reading pictures and scans, fetch them (about 200 MB)
+Everything else works without the recognition models; the app then says "Words in pictures are not read" in red, which is fine. To work on reading pictures and scans, fetch them (about 200 MB)
 and point the app at them:
 
 ```bash

@@ -16,7 +16,7 @@ fn main() -> Result<()> {
             }
             let engine = ocr::Ocr::load(&ocr::models_dir()?).map(std::sync::Arc::new);
             if let Err(e) = &engine {
-                eprintln!("images and scans are skipped: {e}");
+                eprintln!("words in pictures and scans are not read: {e}");
             }
             let r = index.refresh(engine.ok().as_ref(), &mut |_, _, _, _| true)?;
             println!(

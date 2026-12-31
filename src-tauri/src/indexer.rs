@@ -199,7 +199,7 @@ impl Indexer {
                 })
             };
             let engine = load_engine();
-            let missing = engine.as_ref().err().map(|e| format!("Images are skipped: {e}"));
+            let missing = engine.as_ref().err().map(|e| format!("Words in pictures are not read: {e}"));
             let mut engine = engine.ok().map(Arc::new);
             // Raised when a fresh engine alone already needs more than the limit, so it is not restarted for nothing.
             let mut limit = memory_limit();
