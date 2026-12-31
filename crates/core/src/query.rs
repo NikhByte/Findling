@@ -175,12 +175,13 @@ fn parse_on(input: &str, today: NaiveDate) -> Query {
                 }
             }
             "has" => {}
-            "date" | "before" | "after" => {
+            "date" | "before" | "after" | "until" => {
                 if let Some((start, end)) = period(value, today) {
-                    if key != "before" {
+                    if key != "before" && key != "until" {
                         query.from = Some(midnight(if key == "date" || key == "after" { start } else { end }));
                     }
-                    if key == "date" {
+                    // `until:` takes in the period it names, `before:` stops short of it.
+                    if key == "date" || key == "until" {
                         query.until = Some(midnight(end));
                     } else if key == "before" {
                         query.until = Some(midnight(start));
@@ -415,6 +416,37 @@ mod tests {
             let q = parse_on(typed, day(2026, 3, 10));
             assert_eq!((q.words, q.exclude), (vec!["report".to_owned()], Vec::<String>::new()), "{typed}");
         }
+    }
+
+    #[test]
+    fn until_takes_in_the_day_it_names() {
+        let today = day(2026, 3, 10);
+        for (value, next) in [
+            ("2026-03-05", day(2026, 3, 6)),
+            ("2026-01-31", day(2026, 2, 1)),
+            ("2024-02-28", day(2024, 2, 29)),
+            ("2026-12-31", day(2027, 1, 1)),
+            ("2026-02", day(2026, 3, 1)),
+        ] {
+            let q = parse_on(&format!("until:{value}"), today);
+            assert_eq!((q.words.len(), q.from, q.until), (0, None, Some(midnight(next))), "{value}");
+        }
+        let q = parse_on("after:2026-03-05 until:2026-03-05", today);
+        assert_eq!((q.from, q.until), (Some(midnight(day(2026, 3, 5))), Some(midnight(day(2026, 3, 6)))));
+        // Half typed.
+        assert_eq!(parse_on("until:2026-0", today), Query::default());
+    }
+
+    #[test]
+    fn a_day_that_daylight_saving_starts_late_still_starts_on_time() {
+        // In Chile the clocks jump from 0:00 to 1:00 on this day.
+        if !crate::tests::in_zone("America/Santiago", "query::tests::a_day_that_daylight_saving_starts_late_still_starts_on_time") {
+            return;
+        }
+        let at = |d, h| chrono::Utc.with_ymd_and_hms(2026, 9, d, h, 0, 0).unwrap().timestamp();
+        assert_eq!(midnight(day(2026, 9, 5)), at(5, 4));
+        assert_eq!(midnight(day(2026, 9, 6)), at(6, 4));
+        assert_eq!(midnight(day(2026, 9, 7)), at(7, 3));
     }
 
     #[test]

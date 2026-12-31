@@ -1,6 +1,25 @@
 use super::*;
 use std::fs;
 
+/// Whether this run is in the given time zone. If not, the named test is run again in a process that is, as the
+/// zone is read from the environment and tests share theirs.
+pub(crate) fn in_zone(zone: &str, test: &str) -> bool {
+    if std::env::var("TZ").is_ok_and(|z| z == zone) {
+        return true;
+    }
+    if !Path::new("/usr/share/zoneinfo").join(zone).exists() {
+        return false;
+    }
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env("TZ", zone)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && said.contains("1 passed"), "in {zone}: {said}");
+    false
+}
+
 fn setup() -> (tempfile::TempDir, PathBuf, Index) {
     let tmp = tempfile::tempdir().unwrap();
     let docs = tmp.path().join("docs");

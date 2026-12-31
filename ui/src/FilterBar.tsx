@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Menu, MenuItem } from './Menu';
-import { filters, hasToken, isFilter, remove, setFilter, toggle, tokens, valueOf } from './queryTokens';
+import { dayBefore, filters, hasToken, isFilter, remove, setFilter, toggle, tokens, valueOf } from './queryTokens';
 
 interface Props {
   query: string;
@@ -15,21 +15,22 @@ export function FilterBar({ query, onChange }: Props) {
   const date = valueOf(query, 'date');
   const after = valueOf(query, 'after');
   const before = valueOf(query, 'before');
+  const until = valueOf(query, 'until');
   const kind = valueOf(query, 'type');
   const category = valueOf(query, 'is');
   const size = valueOf(query, 'size');
   const pages = valueOf(query, 'pages');
-  const dates = ['date', 'after', 'before'];
+  const dates = ['date', 'after', 'before', 'until'];
   const has = ['link', 'email', 'secret', 'qr'].filter((h) => hasToken(query, `has:${h}`));
 
   const choose = (keys: string[], value: string | null) => onChange(setFilter(query, keys, value ? [value] : []));
 
   return (
     <>
-      <Menu left label="Date" active={!!(date || after || before)} stay>
+      <Menu left label="Date" active={!!(date || after || before || until)} stay>
         {(close) => (
           <>
-            <MenuItem onClick={() => { choose(dates, null); close(); }} on={!date && !after && !before}>Any time</MenuItem>
+            <MenuItem onClick={() => { choose(dates, null); close(); }} on={!date && !after && !before && !until}>Any time</MenuItem>
             {[['today', 'Today'], ['week', 'Past week'], ['month', 'This month'], [String(year), `This year (${year})`]].map(([value, label]) => (
               <MenuItem key={value} on={date === value} onClick={() => { choose(dates, `date:${value}`); close(); }}>{label}</MenuItem>
             ))}
@@ -38,7 +39,7 @@ export function FilterBar({ query, onChange }: Props) {
                 <input type="date" value={after} onChange={(e) => onChange(setFilter(query, ['date', 'after'], e.target.value ? [`after:${e.target.value}`] : []))} className="button" />
               </label>
               <label className="flex items-center justify-between gap-3">To
-                <input type="date" value={before} onChange={(e) => onChange(setFilter(query, ['date', 'before'], e.target.value ? [`before:${e.target.value}`] : []))} className="button" />
+                <input type="date" value={until || dayBefore(before)} onChange={(e) => onChange(setFilter(query, ['date', 'before', 'until'], e.target.value ? [`until:${e.target.value}`] : []))} className="button" />
               </label>
             </div>
           </>
