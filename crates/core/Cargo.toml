@@ -14,7 +14,7 @@ oar-ocr = "0.11"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray"] }
 regex = "1"
 rqrr = "0.11.0"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
