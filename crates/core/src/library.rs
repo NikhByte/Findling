@@ -55,6 +55,12 @@ impl Index {
         Ok(counts)
     }
 
+    /// Files found by name only, because they are too large to read.
+    pub fn too_large_count(&self) -> Result<usize> {
+        let sql = "SELECT count(*) FROM files WHERE partial = 2";
+        Ok(self.db.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
     /// Every added folder with its subfolders, in the order a tree shows them.
     pub fn folders(&self) -> Result<Vec<Folder>> {
         let roots = self.roots()?;

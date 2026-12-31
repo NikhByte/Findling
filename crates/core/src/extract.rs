@@ -145,6 +145,12 @@ pub fn extract(path: &Path, kind: Kind, ocr: Option<&Ocr>) -> Result<Extracted> 
     }
 }
 
+/// A picture without its text: only the small picture is made, which is quick.
+pub fn picture(path: &Path) -> Result<Extracted> {
+    let image = open_image(path)?;
+    Ok(Extracted { body: String::new(), pages: vec![Vec::new()], thumb: Some(thumbnail(&image)?) })
+}
+
 /// Decodes by content, so a wrongly named file still opens. Limits guard against huge images.
 fn open_image(path: &Path) -> Result<DynamicImage> {
     Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)

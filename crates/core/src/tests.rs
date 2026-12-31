@@ -750,14 +750,128 @@ fn screenshots_are_told_from_camera_photos() {
 }
 
 #[test]
-fn camera_photos_are_left_unread_unless_asked_for() {
+fn camera_photos_are_stored_without_their_text_unless_asked_for() {
     let (_tmp, docs, mut index) = setup();
-    for name in ["IMG_1.jpg", "IMG_2.jpg", "Screenshot_1.png"] {
-        fs::write(docs.join(name), "not really a picture").unwrap();
+    for (i, name) in ["IMG_1.jpg", "IMG_2.jpg", "Screenshot_1.png"].iter().enumerate() {
+        picture(docs.join(name), i as u32);
     }
-    assert_eq!(refresh(&mut index).skipped_photos, 2, "by default only the screenshot is wanted");
+    let mut seen = 0;
+    let report = index.refresh(None, &mut |_, _, _, _| {
+        seen += 1;
+        true
+    });
+    let report = report.unwrap();
+    // Without the text models, the screenshot is stored too and waits for them.
+    assert_eq!((report.added, report.failed, report.skipped_photos, seen), (3, 0, 2, 3));
+    assert_eq!(number(&index, "SELECT count(*) FROM files WHERE partial = 1 AND failed = 0 AND thumb IS NOT NULL AND hash != ''"), 3);
+    assert_eq!(number(&index, "SELECT count(*) FROM files WHERE pages = '[[]]'"), 3);
+    assert_eq!(names(&index, "IMG_1"), ["IMG_1.jpg"]);
+    let report = refresh(&mut index);
+    assert_eq!((report.unchanged, report.skipped_photos), (3, 2), "nothing to do while the models are missing");
     index.set_setting("photos", "all").unwrap();
-    assert_eq!(refresh(&mut index).skipped_photos, 0, "all pictures means no photo is left out");
+    let report = refresh(&mut index);
+    assert_eq!((report.unchanged, report.skipped_photos), (3, 0), "all pictures means no photo is left out");
+}
+
+/// A small picture that differs for each `n`.
+fn picture(path: PathBuf, n: u32) {
+    image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([(x * (n + 2)) as u8, (y * 5) as u8, (n * 40) as u8])).save(path).unwrap();
+}
+
+/// Choosing all pictures reads the stored ones, without losing what was learned about how they look.
+#[test]
+fn a_stored_photo_has_its_text_read_later_and_keeps_its_vector() {
+    let Ok(models) = ocr::models_dir() else { return };
+    let Ok(engine) = Ocr::load(&models) else {
+        eprintln!("skipped: the text recognition models are not here");
+        return;
+    };
+    let engine = Arc::new(engine);
+    let (_tmp, docs, mut index) = setup();
+    picture(docs.join("IMG_1.jpg"), 1);
+    let read = |index: &mut Index| index.refresh(Some(&engine), &mut |_, _, _, _| true).unwrap();
+    assert_eq!(read(&mut index).added, 1);
+    index.db.execute("INSERT INTO image_vecs (id, vec) SELECT id, x'01' FROM files", []).unwrap();
+    assert_eq!(read(&mut index).unchanged, 1);
+    index.set_setting("photos", "all").unwrap();
+    assert_eq!(read(&mut index).updated, 1);
+    assert_eq!(number(&index, "SELECT count(*) FROM files WHERE partial = 0"), 1);
+    assert_eq!(number(&index, "SELECT count(*) FROM image_vecs"), 1);
+    // Going back keeps what was read, also when the file is looked at again.
+    index.set_setting("photos", "screenshots").unwrap();
+    assert_eq!(read(&mut index).unchanged, 1);
+    index.reread_all().unwrap();
+    assert_eq!(read(&mut index).updated, 1);
+    assert_eq!(number(&index, "SELECT count(*) FROM files WHERE partial = 0"), 1);
+    // Without the models, what was read is left as it is.
+    index.reread_all().unwrap();
+    assert_eq!(refresh(&mut index).updated, 0);
+    assert_eq!(number(&index, "SELECT count(*) FROM files WHERE partial = 0"), 1);
+}
+
+#[test]
+fn an_unread_copy_never_lends_its_empty_text() {
+    let (_tmp, docs, mut index) = setup();
+    picture(docs.join("IMG_1.jpg"), 1);
+    refresh(&mut index);
+    let hash: String = index.db.query_row("SELECT hash FROM files", [], |r| r.get(0)).unwrap();
+    assert!(index.reusable(&hash, "/elsewhere.jpg").is_none());
+    index.db.execute("UPDATE files SET partial = 0", []).unwrap();
+    assert!(index.reusable(&hash, "/elsewhere.jpg").is_some());
+}
+
+#[test]
+fn a_file_too_large_to_read_is_found_by_its_name_until_it_shrinks() {
+    let (_tmp, docs, mut index) = setup();
+    let large = |name: &str, bytes: u64| fs::File::create(docs.join(name)).unwrap().set_len(bytes).unwrap();
+    large("holiday.jpg", Kind::Image.max_bytes() + 1);
+    large("manual.pdf", Kind::Pdf.max_bytes() + 1);
+    large("server.log", Kind::Text.max_bytes() + 1);
+    let report = refresh(&mut index);
+    assert_eq!((report.added, report.failed, report.skipped_photos), (3, 0, 0));
+    assert_eq!(number(&index, "SELECT count(*) FROM files WHERE partial = 2 AND failed = 0 AND thumb IS NULL AND pages = '[]' AND hash = ''"), 3);
+    assert_eq!(number(&index, "SELECT count(*) FROM texts WHERE length(body) - length(replace(body, char(10), '')) = 1"), 3);
+    assert_eq!(names(&index, "manual"), ["manual.pdf"]);
+    assert_eq!(index.too_large_count().unwrap(), 3);
+    assert_eq!(index.backfill_hashes(10).unwrap(), 0);
+    index.retry_failed().unwrap();
+    assert_eq!(refresh(&mut index).unchanged, 3);
+    fs::write(docs.join("server.log"), "short now, with gooseberry").unwrap();
+    assert_eq!(refresh(&mut index).updated, 1);
+    assert_eq!(names(&index, "gooseberry"), ["server.log"]);
+    assert_eq!(index.too_large_count().unwrap(), 2);
+}
+
+#[test]
+fn an_index_without_the_partial_column_gets_it_in_place() {
+    let (tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "gooseberry").unwrap();
+    refresh(&mut index);
+    index.db.execute_batch("ALTER TABLE files DROP COLUMN partial; PRAGMA user_version = 2").unwrap();
+    drop(index);
+    let mut index = Index::open(&tmp.path().join("db/index.db")).unwrap();
+    assert_eq!(number(&index, "SELECT partial FROM files"), 0);
+    assert_eq!(refresh(&mut index).unchanged, 1);
+}
+
+#[test]
+fn wordless_photos_fold_only_when_nearly_the_same() {
+    let look = |hash, words: &[&str]| Look { hash, words: words.iter().map(|w| w.to_string()).collect() };
+    let photo = 0x00ff_00ff_00ff_00ff;
+    assert!(look(photo, &[]).matches(&look(photo ^ 0b111, &[])));
+    assert!(!look(photo, &[]).matches(&look(photo ^ 0b11111, &[])), "different photos stay apart");
+    assert!(look(photo, &["menu"]).matches(&look(photo ^ 0b11111, &["menu"])));
+}
+
+#[test]
+fn a_picture_too_large_to_read_gets_no_vector() {
+    let (_tmp, docs, mut index) = setup();
+    fs::File::create(docs.join("huge.png")).unwrap().set_len(Kind::Image.max_bytes() + 1).unwrap();
+    refresh(&mut index);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pictures");
+    index.set_clip(Some(Arc::new(Clip::load(&dir).unwrap())));
+    assert_eq!(index.embed_pictures(8).unwrap(), 0);
+    assert_eq!(number(&index, "SELECT count(*) FROM image_vecs"), 0);
 }
 
 #[test]
@@ -800,7 +914,7 @@ fn files_skipped_as_too_slow_are_counted_listed_and_not_retried_at_every_start()
     let item = |path: &Path| {
         let meta = fs::metadata(path).unwrap();
         let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
-        Pending { path: path.to_str().unwrap().into(), kind: Kind::Text, mtime, size: meta.len() as i64, old: None }
+        Pending { path: path.to_str().unwrap().into(), kind: Kind::Text, mtime, size: meta.len() as i64, old: None, partial: 0 }
     };
     index.store(&item(&slow), &extract::Extracted::default(), FAILED_SLOW, None).unwrap();
     index.store(&item(&broken), &extract::Extracted::default(), FAILED_READ, None).unwrap();
@@ -902,7 +1016,7 @@ fn an_index_from_an_older_version_is_only_tidied_after_shrink() {
 fn a_removed_picture_takes_its_vector_with_it_and_a_kept_one_does_not_lose_it() {
     let (_tmp, docs, mut index) = setup();
     let path = docs.join("a.png");
-    let item = |old| Pending { path: path.to_str().unwrap().into(), kind: Kind::Image, mtime: 1, size: 1, old };
+    let item = |old| Pending { path: path.to_str().unwrap().into(), kind: Kind::Image, mtime: 1, size: 1, old, partial: 0 };
     index.store(&item(None), &extract::Extracted::default(), 0, Some("one")).unwrap();
     let vectors = |index: &Index| number(index, "SELECT count(*) FROM image_vecs");
     index.db.execute("INSERT INTO image_vecs (id, vec) VALUES (1, x'01')", []).unwrap();

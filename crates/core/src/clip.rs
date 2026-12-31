@@ -152,7 +152,7 @@ impl Clip {
             )?;
         }
         let todo: Vec<(i64, String)> = db
-            .prepare("SELECT id, path FROM files WHERE kind = 'image' AND failed = 0 AND id NOT IN (SELECT id FROM image_vecs) LIMIT ?1")?
+            .prepare("SELECT id, path FROM files WHERE kind = 'image' AND failed = 0 AND partial != 2 AND id NOT IN (SELECT id FROM image_vecs) LIMIT ?1")?
             .query_map([batch as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (id, path) in todo {
@@ -174,7 +174,7 @@ impl Clip {
     }
 
     pub fn pending(&self, db: &Connection) -> Result<usize> {
-        let sql = "SELECT count(*) FROM files WHERE kind = 'image' AND failed = 0 AND id NOT IN (SELECT id FROM image_vecs)";
+        let sql = "SELECT count(*) FROM files WHERE kind = 'image' AND failed = 0 AND partial != 2 AND id NOT IN (SELECT id FROM image_vecs)";
         Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
     }
 

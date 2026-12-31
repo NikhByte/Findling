@@ -96,7 +96,8 @@ pub struct IndexReport {
     /// Left out as code or data files, and as software project folders.
     pub skipped_code: usize,
     pub skipped_projects: usize,
-    /// Camera photos not read yet, because only screenshots are read unless "photos" is set to "all".
+    /// Camera photos whose text is not read, because only screenshots are read unless "photos" is set to "all".
+    /// They are still found by name and by what they show.
     pub skipped_photos: usize,
     /// The first file that could not be saved, if any; the scan carries on past it.
     pub problem: Option<String>,
@@ -172,12 +173,15 @@ impl Look {
 
     fn matches(&self, other: &Self) -> bool {
         // Without words either, there is nothing to tell a black picture from a white one by.
-        if self.words.is_empty() && other.words.is_empty() && (self.plain() || other.plain()) {
+        let wordless = self.words.is_empty() && other.words.is_empty();
+        if wordless && (self.plain() || other.plain()) {
             return false;
         }
+        // Camera photos have no words, so different ones must not fold together on a rough likeness.
+        let closest = if wordless { 3 } else { 8 };
         let shared = self.words.intersection(&other.words).count();
         let all = self.words.union(&other.words).count();
-        (self.hash ^ other.hash).count_ones() <= 8 && (all == 0 || shared * 10 >= all * 8)
+        (self.hash ^ other.hash).count_ones() <= closest && (all == 0 || shared * 10 >= all * 8)
     }
 }
 
@@ -279,6 +283,10 @@ pub const READ_LIMIT: Duration = Duration::from_secs(60);
 /// until the file changes).
 const FAILED_READ: i64 = 1;
 const FAILED_SLOW: i64 = 2;
+/// Marks in the `partial` column; 0 is a file read as usual. A picture stored without its text, and a file
+/// that is too large and stored by its name only.
+const PICTURE_ONLY: i64 = 1;
+const NAME_ONLY: i64 = 2;
 
 /// Runs `work` on its own thread and waits at most `limit` for it. `None` means it was too slow: the work is told
 /// to stop at its next safe point, and its thread is kept in `late` so the next file can wait for it to end.
@@ -350,6 +358,8 @@ struct Pending {
     mtime: i64,
     size: i64,
     old: Option<i64>,
+    /// How much of the file is read; see the `partial` column.
+    partial: i64,
 }
 
 impl Index {
@@ -377,7 +387,8 @@ impl Index {
                  failed INTEGER NOT NULL,
                  pages TEXT NOT NULL,
                  thumb BLOB,
-                 hash TEXT
+                 hash TEXT,
+                 partial INTEGER NOT NULL DEFAULT 0
              );
              {TEXTS};
              CREATE TABLE IF NOT EXISTS saved (query TEXT PRIMARY KEY);
@@ -402,6 +413,13 @@ impl Index {
             .exists([])?;
         if !has_hash {
             index.db.execute("ALTER TABLE files ADD COLUMN hash TEXT", [])?;
+        }
+        let has_partial = index
+            .db
+            .prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'partial'")?
+            .exists([])?;
+        if !has_partial {
+            index.db.execute("ALTER TABLE files ADD COLUMN partial INTEGER NOT NULL DEFAULT 0", [])?;
         }
         index.watch_picture_vectors()?;
         index.upgrade()?;
@@ -793,6 +811,13 @@ impl Index {
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
             .collect::<rusqlite::Result<_>>()?;
 
+        // Files not read in full, with their `partial` and `failed` marks.
+        let short: HashMap<i64, (i64, i64)> = self
+            .db
+            .prepare("SELECT id, partial, failed FROM files WHERE partial != 0")?
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+
         let excluded = self.excluded()?;
         // Folders can sit inside other added folders, so the same file may be reached twice.
         let mut visited: HashSet<String> = HashSet::new();
@@ -823,9 +848,6 @@ impl Index {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
-                if meta.len() > kind.limit_for(entry.path()) {
-                    continue;
-                }
                 let mtime = meta
                     .modified()
                     .ok()
@@ -833,20 +855,36 @@ impl Index {
                     .map_or(0, |d| d.as_nanos() as i64);
                 let size = meta.len() as i64;
                 let old = known.remove(path);
-                if matches!(old, Some((_, m, s)) if m == mtime && s == size) {
+                let unchanged = matches!(old, Some((_, m, s)) if m == mtime && s == size);
+                let old = old.map(|o| o.0);
+                let was = old.and_then(|id| short.get(&id).copied());
+                let too_large = meta.len() > kind.limit_for(entry.path());
+                // Camera photos have their text read only when asked for. One already read keeps being kept up to date.
+                let wanted = kind != Kind::Image
+                    || all_pictures
+                    || extract::looks_like_screenshot(entry.path())
+                    || (old.is_some() && was.is_none());
+                if !too_large && !wanted {
+                    report.skipped_photos += 1;
+                }
+                // A picture stored without its text is read once that is wanted and possible.
+                let due = !too_large && wanted && ocr.is_some() && was == Some((PICTURE_ONLY, 0));
+                if unchanged && !due {
                     report.unchanged += 1;
                     continue;
                 }
-                // Camera photos are only read when asked for. One already in the index keeps being kept up to date.
-                if kind == Kind::Image && !all_pictures && old.is_none() && !extract::looks_like_screenshot(entry.path()) {
-                    report.skipped_photos += 1;
-                    continue;
-                }
-                // Without the models, leave images for later instead of marking them failed.
-                if kind == Kind::Image && ocr.is_none() {
-                    continue;
-                }
-                pending.push(Pending { path: path.to_owned(), kind, mtime, size, old: old.map(|o| o.0) });
+                let partial = if too_large {
+                    NAME_ONLY
+                } else if kind == Kind::Image && !(wanted && ocr.is_some()) {
+                    // Without the models, what was read before stays until they are back.
+                    if wanted && old.is_some() && was.is_none() {
+                        continue;
+                    }
+                    PICTURE_ONLY
+                } else {
+                    0
+                };
+                pending.push(Pending { path: path.to_owned(), kind, mtime, size, old, partial });
             }
         }
 
@@ -894,30 +932,45 @@ impl Index {
         pending.dedup_by(|a, b| a.path == b.path);
         let total = pending.len();
         let mut late: Vec<JoinHandle<()>> = Vec::new();
-        for (done, item) in pending.into_iter().enumerate() {
+        for (done, mut item) in pending.into_iter().enumerate() {
             if !progress(done, total, &item.path, report.slow) {
                 break;
             }
             // A broken file must not stop the rest.
             // The same picture under another name, or moved, is not read again.
-            let hash = hash_of(Path::new(&item.path), item.kind, item.size);
-            let (data, failed) = match hash.as_deref().and_then(|h| self.reusable(h, &item.path)) {
-                Some(data) => (data, 0),
-                None => {
-                    // Reading happens on its own thread, so a file that never ends can be walked away from.
-                    wait_for_late(&mut late, Duration::from_secs(30));
-                    let (path, kind, engine) = (item.path.clone(), item.kind, ocr.cloned());
-                    let outcome = run_within(self.read_limit, &mut late, move |cancel| {
-                        ocr::set_cancel(Some(cancel));
-                        extract::extract(Path::new(&path), kind, engine.as_deref())
-                    });
-                    match outcome {
-                        Some(Ok(Ok(data))) => (data, 0),
-                        None => {
-                            report.slow += 1;
-                            (extract::Extracted::default(), FAILED_SLOW)
+            // A file that is too large is never opened; its empty hash keeps the backfill from reading it.
+            let hash = match item.partial {
+                NAME_ONLY => Some(String::new()),
+                _ => hash_of(Path::new(&item.path), item.kind, item.size),
+            };
+            let (data, failed) = if item.partial == NAME_ONLY {
+                (extract::Extracted::default(), 0)
+            } else {
+                match hash.as_deref().and_then(|h| self.reusable(h, &item.path)) {
+                    Some(data) => {
+                        item.partial = 0;
+                        (data, 0)
+                    }
+                    None => {
+                        // Reading happens on its own thread, so a file that never ends can be walked away from.
+                        wait_for_late(&mut late, Duration::from_secs(30));
+                        let (path, kind, partial, engine) = (item.path.clone(), item.kind, item.partial, ocr.cloned());
+                        let outcome = run_within(self.read_limit, &mut late, move |cancel| {
+                            ocr::set_cancel(Some(cancel));
+                            if partial == PICTURE_ONLY {
+                                extract::picture(Path::new(&path))
+                            } else {
+                                extract::extract(Path::new(&path), kind, engine.as_deref())
+                            }
+                        });
+                        match outcome {
+                            Some(Ok(Ok(data))) => (data, 0),
+                            None => {
+                                report.slow += 1;
+                                (extract::Extracted::default(), FAILED_SLOW)
+                            }
+                            _ => (extract::Extracted::default(), FAILED_READ),
                         }
-                        _ => (extract::Extracted::default(), FAILED_READ),
                     }
                 }
             };
@@ -945,7 +998,7 @@ impl Index {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(id) = item.old {
             let old_hash: Option<String> = tx.query_row("SELECT hash FROM files WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
-            if hash.is_none() || old_hash.as_deref() != hash {
+            if item.partial == NAME_ONLY || hash.is_none() || old_hash.as_deref() != hash {
                 // What the picture shows may have changed, so it is looked at again.
                 tx.execute("DELETE FROM image_vecs WHERE id = ?1", [id])?;
             }
@@ -953,9 +1006,9 @@ impl Index {
             if old_body.as_deref() == Some(body.as_str()) {
                 // Read again with the same outcome: the search index needs no change, and so does not grow.
                 tx.execute(
-                    "UPDATE files SET path = ?2, kind = ?3, mtime = ?4, size = ?5, failed = ?6, pages = ?7, thumb = ?8, hash = ?9
-                     WHERE id = ?1",
-                    params![id, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash],
+                    "UPDATE files SET path = ?2, kind = ?3, mtime = ?4, size = ?5, failed = ?6, pages = ?7, thumb = ?8, hash = ?9,
+                     partial = ?10 WHERE id = ?1",
+                    params![id, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash, item.partial],
                 )?;
                 tx.commit()?;
                 return Ok(());
@@ -966,9 +1019,9 @@ impl Index {
         }
         // An updated file keeps its id, so an open window still points at it.
         tx.execute(
-            "INSERT INTO files (id, path, kind, mtime, size, failed, pages, thumb, hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![item.old, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash],
+            "INSERT INTO files (id, path, kind, mtime, size, failed, pages, thumb, hash, partial)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![item.old, item.path, item.kind.name(), item.mtime, item.size, failed, pages, data.thumb, hash, item.partial],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO texts (rowid, body) VALUES (?1, ?2)", params![id, body])?;
@@ -982,7 +1035,7 @@ impl Index {
         self.db
             .query_row(
                 "SELECT files.pages, files.thumb, texts.body FROM files JOIN texts ON texts.rowid = files.id
-                 WHERE files.hash = ?1 AND files.failed = 0 AND files.path != ?2 LIMIT 1",
+                 WHERE files.hash = ?1 AND files.failed = 0 AND files.partial = 0 AND files.path != ?2 LIMIT 1",
                 params![hash, path],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, String>(2)?)),
             )
@@ -1441,7 +1494,8 @@ fn snippet(body: &str, words: &[String]) -> String {
 }
 
 fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {
-    if kind == Kind::Text || size > 30_000_000 {
+    // Every picture that is read gets one, so what was learned about it survives reading it again.
+    if kind == Kind::Text || size as u64 > Kind::Image.max_bytes() {
         return None;
     }
     Some(blake3::hash(&std::fs::read(path).ok()?).to_hex().to_string())
