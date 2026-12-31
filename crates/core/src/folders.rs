@@ -114,6 +114,8 @@ pub(crate) struct Rules {
     /// Real places already reached through a link, so nothing is indexed twice.
     linked_dirs: HashSet<PathBuf>,
     linked_files: HashSet<PathBuf>,
+    /// The linked folders that were walked: the path as reached, and where it really leads.
+    pub(crate) followed: Vec<(PathBuf, PathBuf)>,
     /// The project folders left out.
     pub(crate) skipped: BTreeSet<String>,
 }
@@ -132,6 +134,7 @@ impl Rules {
             links: HashMap::new(),
             linked_dirs: HashSet::new(),
             linked_files: HashSet::new(),
+            followed: Vec::new(),
             skipped: BTreeSet::new(),
         }
     }
@@ -259,6 +262,7 @@ impl Rules {
         }
         if let Some(target) = target.filter(|_| reached) {
             self.linked_dirs.insert(target.to_path_buf());
+            self.followed.push((start.to_path_buf(), target.to_path_buf()));
         }
         links
     }

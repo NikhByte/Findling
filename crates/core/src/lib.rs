@@ -1,5 +1,6 @@
 //! Findling's index: watch chosen folders, store their text in SQLite, search it.
 
+mod away;
 pub mod extract;
 mod folders;
 pub mod info;
@@ -988,8 +989,10 @@ impl Index {
             })
         };
 
-        // Drop what is gone. A missing root or the target of a link (say, an unplugged drive) keeps its entries.
+        // Drop what is gone. A missing root or the target of a link (say, an unplugged drive) keeps its entries, and
+        // `away` tells other drives and shares that dropped out from files that were deleted.
         let absent: Vec<&String> = roots.iter().filter(|r| !Path::new(r).exists()).collect();
+        let mut away = away::Away::new(self, &roots, &rules.followed)?;
         let mut gone = Vec::new();
         for (path, (id, _, _)) in &known {
             let file = Path::new(path);
@@ -999,12 +1002,17 @@ impl Index {
             let ruled_out = !added_itself(&roots, file)
                 && ((!include_code && (extract::is_code(file) || rules.in_project(file)))
                     || in_skipped_dir(file)
-                    || rules.through_link(file));
-            if !kept_for_later && (orphan || ruled_out || matches!(file.try_exists(), Ok(false))) {
+                    // A file that is missing behind a link is for `away` to judge.
+                    || (rules.through_link(file) && file.exists()));
+            if kept_for_later {
+                continue;
+            }
+            if orphan || ruled_out || (matches!(file.try_exists(), Ok(false)) && !away.keeps(self, file)?) {
                 gone.push(*id);
             }
         }
         self.delete(&gone)?;
+        away.save(self)?;
         report.removed = gone.len();
 
         // Cheap files first so search is useful at once, then screenshots before photos, newest first.
