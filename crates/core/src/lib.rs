@@ -693,8 +693,13 @@ impl Index {
 
     /// Remembers a folder or a single file to keep indexed.
     pub fn add_root(&self, path: &Path) -> Result<()> {
+        self.add_root_under(path, dirs::home_dir().as_deref())
+    }
+
+    /// `add_root` with the home folder given, so that tests can use a made-up one.
+    fn add_root_under(&self, path: &Path, home: Option<&Path>) -> Result<()> {
         let path = path.canonicalize().with_context(|| format!("not found: {}", path.display()))?;
-        if path.parent().is_none() || dirs::home_dir().is_some_and(|home| path == home) {
+        if holds_home(&path, home) {
             bail!("pick a folder inside your home folder, not all of it");
         }
         if path.is_file() && Kind::of(&path).is_none() {
@@ -1718,6 +1723,12 @@ fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {
         return None;
     }
     Some(blake3::hash(&std::fs::read(path).ok()?).to_hex().to_string())
+}
+
+/// The home folder, every folder that holds it, and the whole disk are too much to index.
+fn holds_home(path: &Path, home: Option<&Path>) -> bool {
+    let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_path_buf()));
+    path.parent().is_none() || home.is_some_and(|h| h.starts_with(path))
 }
 
 /// Whether the user added this very file. The rules about types and places are for what is found inside folders.

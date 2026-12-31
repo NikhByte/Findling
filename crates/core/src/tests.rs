@@ -671,6 +671,26 @@ fn a_file_added_by_itself_is_read_whatever_its_type() {
     assert!(index.add_root(&docs.join("film.mp4")).is_err());
 }
 
+/// A made-up home, so nothing real is ever looked at.
+#[cfg(unix)]
+#[test]
+fn whatever_holds_the_home_folder_is_refused_like_it() {
+    let (tmp, _docs, index) = setup();
+    let base = tmp.path().canonicalize().unwrap();
+    let home = base.join("people/me");
+    fs::create_dir_all(home.join("docs")).unwrap();
+    fs::create_dir_all(base.join("people/meadow")).unwrap();
+    std::os::unix::fs::symlink(base.join("people"), base.join("link")).unwrap();
+    let add = |path: PathBuf, home: &Path| index.add_root_under(&path, Some(home)).is_ok();
+    for refused in [home.clone(), base.join("people"), base.clone(), base.join("link"), PathBuf::from("/")] {
+        assert!(!add(refused.clone(), &home), "{}", refused.display());
+    }
+    // The same when the home folder is itself reached through a link.
+    assert!(!add(base.join("people"), &base.join("link/me")));
+    assert!(add(home.join("docs"), &home));
+    assert!(add(base.join("people/meadow"), &home));
+}
+
 #[test]
 fn skips_virtual_environments_and_forgets_ones_already_indexed() {
     let (_tmp, docs, mut index) = setup();
