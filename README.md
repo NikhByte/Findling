@@ -18,7 +18,8 @@ Version 0.5.0, in development (see [PLAN.md](PLAN.md)). Linux only for now.
 - Click or drag on an image to copy just those lines
 - Filters: `type:pdf`, `type:image`, `type:text`, `in:folder`, `date:week`, `before:2026-03`, `after:aug`
 - With few exact matches, typos, misread characters and related words are tried, and labelled
-- Optional meaning search: a small model on your computer lets `kettle` also find a file that says `teapot`. Each word you type still has to be found, by spelling or by meaning, and results found by meaning are labelled
+- Photos are found by name and, with the picture model, by what they show. Reading the words in camera photos (JPEG) is a choice in Settings
+- Files too large to read (text over 5 MB, pictures over 30 MB, PDFs over 100 MB, office files over 200 MB) are found by name only
 - Save searches you use often
 - Sidebar with every indexed folder, file counts and one-click narrowing; leave any subfolder out
 - List or thumbnail grid; sort by best match, date or name
@@ -143,13 +144,13 @@ The AppImage runs anywhere but cannot register the GNOME overview search provide
 When running a plain build, put `det.onnx`, `rec.onnx` and `dict.txt` in
 `~/.local/share/findling/models/`.
 
-For meaning search, `scripts/get-models.sh` also fetches an English text model into a `meaning` folder next to those
-files (`model.onnx` and `tokenizer.json`). Without it the app searches by spelling only, and Settings says so.
+Search by meaning (`kettle` finding a file that says `teapot`) is switched off in this version. Its model is not
+packaged, and `scripts/get-models.sh` fetches it only when run with `--meaning`.
 
 For picture search (typing `red car` to find photos with no text), the same script fetches a CLIP model into a
 `pictures` folder (`vision.onnx`, `text.onnx`, `tokenizer.json`). Pictures are looked at in the background after
-everything else, and results that look like your words are added after the text matches. Without the model, pictures are
-found by their text only.
+everything else, and results that look like your words are added after the text matches. This includes camera photos whose
+words are not read. Without the model, pictures are found by their name and text only.
 
 ## Tests
 

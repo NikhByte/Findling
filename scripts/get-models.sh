@@ -1,6 +1,15 @@
 #!/bin/sh
-# Downloads the text recognition models into src-tauri/models for packaging.
+# Downloads the text recognition and picture models into src-tauri/models for packaging.
+# Usage: scripts/get-models.sh [--meaning]
+#   --meaning  also fetch the model for search by meaning, which this version does not use
 set -eu
+want_meaning=
+for arg in "$@"; do
+  case "$arg" in
+    --meaning) want_meaning=1 ;;
+    *) echo "Usage: scripts/get-models.sh [--meaning]" >&2; exit 2 ;;
+  esac
+done
 dir="$(dirname "$0")/../src-tauri/models"
 base="https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6"
 mkdir -p "$dir"
@@ -34,13 +43,17 @@ sha256sum -c <<'SUMS'
 SUMS
 
 # Meaning model for "kettle finds teapot": BGE small (English), an 8-bit ONNX export, about 35 MB.
-# It is optional. Without it Findling searches by spelling only.
+# Search by meaning is switched off in this version and the package leaves this model out.
 meaning="./meaning"   # the script is already inside the models folder
-mkdir -p "$meaning"
-hub="https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main"
-curl -fsSL "$hub/onnx/model_quantized.onnx" -o "$meaning/model.onnx"
-curl -fsSL "$hub/tokenizer.json" -o "$meaning/tokenizer.json"
-echo "meaning model: $(du -h "$meaning/model.onnx" | cut -f1)"
+if [ -n "$want_meaning" ]; then
+  mkdir -p "$meaning"
+  hub="https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main"
+  curl -fsSL "$hub/onnx/model_quantized.onnx" -o "$meaning/model.onnx"
+  curl -fsSL "$hub/tokenizer.json" -o "$meaning/tokenizer.json"
+  echo "meaning model: $(du -h "$meaning/model.onnx" | cut -f1)"
+elif [ -d "$meaning" ]; then
+  echo "Note: src-tauri/models/meaning is left over from before. It is not used or packaged; you can delete it."
+fi
 
 # Picture model for "red car finds photos of red cars": CLIP ViT-B/32, 8-bit, about 150 MB. Optional.
 # It needs vision.onnx (picture to vector), text.onnx (words to vector) and tokenizer.json.

@@ -18,7 +18,12 @@
       }
     },
     "resources": {
-      "models/": "models/",
+      "models/det.onnx": "models/det.onnx",
+      "models/rec.onnx": "models/rec.onnx",
+      "models/dict.txt": "models/dict.txt",
+      "models/pictures/vision.onnx": "models/pictures/vision.onnx",
+      "models/pictures/text.onnx": "models/pictures/text.onnx",
+      "models/pictures/tokenizer.json": "models/pictures/tokenizer.json",
       "../THIRD_PARTY.md": "THIRD_PARTY.md",
       "../LICENSE": "LICENSE"
     }
