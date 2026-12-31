@@ -89,24 +89,34 @@ fn tokens(input: &str) -> Vec<(String, bool)> {
     found
 }
 
-/// True when every word has an occurrence and one of each lie within `span` words.
+/// True when one occurrence of every word can be picked so that they lie within `span` words of each other.
+/// A word may be a phrase or have a hyphen: it then covers several words of the text, and the distance to it is
+/// counted from its nearer end.
 pub fn within(lower: &str, words: &[String], span: usize) -> bool {
-    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
-    let places: Vec<Vec<usize>> = words
-        .iter()
-        .map(|w| tokens.iter().enumerate().filter(|(_, t)| t.contains(w.as_str())).map(|(i, _)| i).collect())
-        .collect();
-    if places.iter().any(Vec::is_empty) {
-        return false;
-    }
-    places[0].iter().any(|&p| {
-        let (mut low, mut high) = (p, p);
-        for other in &places[1..] {
-            let nearest = other.iter().copied().min_by_key(|q| q.abs_diff(p)).unwrap_or(p);
-            low = low.min(nearest);
-            high = high.max(nearest);
+    // Where each word of the text starts and ends.
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    for (at, c) in lower.char_indices().filter(|(_, c)| c.is_alphanumeric()) {
+        match tokens.last_mut() {
+            Some(token) if token.1 == at => token.1 += c.len_utf8(),
+            _ => tokens.push((at, at + c.len_utf8())),
         }
-        high - low <= span
+    }
+    // The first and last word of the text that each occurrence touches.
+    let places: Vec<Vec<(usize, usize)>> = words
+        .iter()
+        .map(|w| {
+            lower
+                .match_indices(w.as_str())
+                .map(|(at, found)| {
+                    let last = tokens.partition_point(|t| t.0 < at + found.len()).saturating_sub(1);
+                    (tokens.partition_point(|t| t.1 <= at).min(last), last)
+                })
+                .collect()
+        })
+        .collect();
+    // Some occurrence ends first among those picked. With each as that one, the others are taken as early as they can be.
+    places.iter().flatten().any(|&(_, end)| {
+        places.iter().all(|list| list.get(list.partition_point(|p| p.1 < end)).is_some_and(|p| p.0 <= end + span))
     })
 }
 
@@ -447,6 +457,21 @@ mod tests {
         assert_eq!(midnight(day(2026, 9, 5)), at(5, 4));
         assert_eq!(midnight(day(2026, 9, 6)), at(6, 4));
         assert_eq!(midnight(day(2026, 9, 7)), at(7, 3));
+    }
+
+    #[test]
+    fn near_works_with_phrases_hyphens_and_many_words() {
+        let close = |text: &str, words: &[&str], span| within(text, &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), span);
+        assert!(close("send the e-mail today", &["e-mail", "today"], 1));
+        assert!(!close("send the e-mail to me today", &["e-mail", "today"], 2));
+        assert!(close("the quick brown fox", &["quick brown", "fox"], 1));
+        assert!(close("fox, then quick brown", &["quick brown", "fox"], 2));
+        assert!(!close("quick brown a b c fox", &["quick brown", "fox"], 3));
+        // Only the second "a" is near both others: the nearest one to each, taken from the first word, is not enough.
+        assert!(close("b x x a b c", &["a", "b", "c"], 2));
+        assert!(close("c x x x a x b x c", &["a", "b", "c"], 4));
+        assert!(!close("a x x b x x c", &["a", "b", "c"], 5));
+        assert!(!close("a b", &["a", "missing"], 9));
     }
 
     #[test]
