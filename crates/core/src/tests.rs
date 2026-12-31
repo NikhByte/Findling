@@ -643,6 +643,34 @@ fn reads_common_code_files_only_when_asked_and_drops_them_when_turned_off() {
     assert_eq!(names(&index, "marmot").len(), 7);
 }
 
+/// The type rules are for what is found inside folders, not for a file the user points at.
+#[test]
+fn a_file_added_by_itself_is_read_whatever_its_type() {
+    let (tmp, docs, mut index) = setup();
+    let docs = docs.canonicalize().unwrap();
+    fs::create_dir_all(docs.join("app/.cache")).unwrap();
+    fs::write(docs.join("app/Cargo.toml"), "").unwrap();
+    let alone = tmp.path().join("alone.json");
+    let asked = [alone.clone(), docs.join("data.json"), docs.join("app/page.html"), docs.join("app/.cache/kept.json"), docs.join("IMG_1.jpg")];
+    for path in asked.iter().chain([&docs.join("other.json"), &docs.join("IMG_2.jpg")]) {
+        fs::write(path, "narwhal").unwrap();
+    }
+    for path in &asked {
+        index.add_root(path).unwrap();
+    }
+    let kept = ["alone.json", "data.json", "kept.json", "page.html"];
+    let first = refresh(&mut index);
+    assert_eq!(names(&index, "narwhal"), kept);
+    assert_eq!(first.skipped_photos, 1, "the photo that was added by itself has its text read");
+    let again = refresh(&mut index);
+    // The two pictures are there too, without their text.
+    assert_eq!((again.added, again.removed, again.unchanged), (0, 0, 6));
+    assert_eq!(names(&index, "narwhal"), kept);
+
+    fs::write(docs.join("film.mp4"), "x").unwrap();
+    assert!(index.add_root(&docs.join("film.mp4")).is_err());
+}
+
 #[test]
 fn skips_virtual_environments_and_forgets_ones_already_indexed() {
     let (_tmp, docs, mut index) = setup();

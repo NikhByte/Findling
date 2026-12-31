@@ -915,7 +915,8 @@ impl Index {
         let mut rules = folders::Rules::new(&roots, excluded, self.included_projects()?, include_code);
         for root in &roots {
             for file in rules.files(root) {
-                if !include_code && extract::is_code(&file) {
+                let asked = added_itself(&roots, &file);
+                if !include_code && !asked && extract::is_code(&file) {
                     report.skipped_code += 1;
                     continue;
                 }
@@ -941,6 +942,7 @@ impl Index {
                 // Camera photos have their text read only when asked for. One already read keeps being kept up to date.
                 let wanted = kind != Kind::Image
                     || all_pictures
+                    || asked
                     || extract::looks_like_screenshot(&file)
                     || (old.is_some() && was.is_none());
                 if !too_large && !wanted {
@@ -989,9 +991,10 @@ impl Index {
             let kept_for_later = absent.iter().any(|r| file.starts_with(r)) || rules.behind_dead_link(file);
             let orphan = !roots.iter().any(|r| file.starts_with(r));
             // What the rules now leave out is forgotten too; the files stay on disk.
-            let ruled_out = (!include_code && (extract::is_code(file) || rules.in_project(file)))
-                || in_skipped_dir(file)
-                || rules.through_link(file);
+            let ruled_out = !added_itself(&roots, file)
+                && ((!include_code && (extract::is_code(file) || rules.in_project(file)))
+                    || in_skipped_dir(file)
+                    || rules.through_link(file));
             if !kept_for_later && (orphan || ruled_out || matches!(file.try_exists(), Ok(false))) {
                 gone.push(*id);
             }
@@ -1715,6 +1718,11 @@ fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {
         return None;
     }
     Some(blake3::hash(&std::fs::read(path).ok()?).to_hex().to_string())
+}
+
+/// Whether the user added this very file. The rules about types and places are for what is found inside folders.
+fn added_itself(roots: &[String], file: &Path) -> bool {
+    roots.iter().any(|r| Path::new(r) == file)
 }
 
 fn is_skipped(entry: &DirEntry) -> bool {
