@@ -340,6 +340,9 @@ struct Overview {
     /// Files and project folders left out by the code rules, at the last look.
     skipped_code: usize,
     skipped_projects: usize,
+    /// Some of those project folders, and the ones the user chose to include.
+    skipped_project_paths: Vec<String>,
+    included_projects: Vec<String>,
     /// Camera photos whose text is not read because only screenshots are.
     skipped_photos: usize,
     /// Files found by name only, because they are too large.
@@ -412,6 +415,8 @@ async fn overview(indexer: State<'_, Indexer>, folders: State<'_, FolderList>) -
         status: indexer.status(),
         skipped_code: skipped.0,
         skipped_projects: skipped.1,
+        skipped_project_paths: index.skipped_project_paths().map_err(fail)?.into_iter().take(50).collect(),
+        included_projects: index.included_projects().map_err(fail)?,
         skipped_photos: index.setting("skipped_photos").map_err(fail)?.and_then(|s| s.parse().ok()).unwrap_or(0),
         too_large: index.too_large_count().map_err(fail)?,
         program: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
@@ -437,6 +442,14 @@ async fn set_setting(key: String, value: String, indexer: State<'_, Indexer>) ->
 #[tauri::command]
 async fn set_excluded(path: String, exclude: bool, indexer: State<'_, Indexer>) -> Reply<()> {
     open_index()?.set_excluded(&path, exclude).map_err(fail)?;
+    indexer.rescan();
+    Ok(())
+}
+
+/// Indexes a skipped project folder after all, or takes that back.
+#[tauri::command]
+async fn include_project(path: String, include: bool, indexer: State<'_, Indexer>) -> Reply<()> {
+    open_index()?.set_project_included(&path, include).map_err(fail)?;
     indexer.rescan();
     Ok(())
 }
@@ -980,7 +993,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            search, select_all, duplicates, preview, info, suggest, timeline, collections, hide_window, open_main, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, rescan, thumbnail,
+            search, select_all, duplicates, preview, info, suggest, timeline, collections, hide_window, open_main, unreadable, shrink_index, paste_files, diagnostics, page_thumb, overview, word_counts, set_saved, set_setting, set_excluded, include_project, rescan, thumbnail,
             trash_item, undo_trash, crop, copy_image, copy_files, open_path, set_autostart, add_paths, pick, remove_root, open_item, close_window
         ])
         .run(tauri::generate_context!())
