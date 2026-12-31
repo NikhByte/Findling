@@ -1476,10 +1476,29 @@ impl Index {
         Ok(hits)
     }
 
-    /// For each typed word, how many files contain it under the same filters.
+    /// For each typed word, how many files contain it under the same filters and exclusions. `near:` is left out:
+    /// it is about how the words lie to each other, and each number is about one word.
     pub fn word_counts(&self, input: &str, scope: &Scope) -> Result<Vec<WordCount>> {
         let query = query::parse(input);
-        let (clauses, args) = filters(&query, scope);
+        let (mut clauses, mut args) = filters(&query, scope);
+        // What the search index can answer is asked of it, so that few texts or none have to be read.
+        let (indexed, others): (Vec<&String>, Vec<&String>) =
+            query.exclude.iter().partition(|x| !x.contains(' ') && x.chars().count() >= 3);
+        for wanted in indexed.into_iter().filter_map(|x| query::indexable(x)) {
+            clauses.push("texts.rowid NOT IN (SELECT rowid FROM texts WHERE texts MATCH ?)".to_owned());
+            args.push(wanted.into());
+        }
+        if query.has_link {
+            // Only these can have one; `keeps` looks closer.
+            clauses.push(r#"texts.rowid IN (SELECT rowid FROM texts WHERE texts MATCH '"http://" OR "https://" OR "www."')"#.to_owned());
+        }
+        // The rest can only be told from the text itself, and then each file has to be read.
+        let read = !others.is_empty()
+            || query.category.is_some_and(|c| c.needs_text())
+            || query.has_link
+            || query.has_email
+            || query.has_secret
+            || query.has_qr;
         let mut counts = Vec::new();
         for word in &query.words {
             let mut clauses = clauses.clone();
@@ -1497,8 +1516,13 @@ impl Index {
                 }
             }
             let from = format!("FROM texts JOIN files ON files.id = texts.rowid WHERE {}", clauses.join(" AND "));
-            let files = if word.contains(' ') {
-                self.count_texts(&from, args, |body| query::has_phrase(&body.to_lowercase(), word))?
+            let phrase = word.contains(' ');
+            let files = if phrase || read {
+                self.count_texts(&from, args, |body| {
+                    let lower = body.to_lowercase();
+                    // A single word was already found by the database.
+                    (!phrase || query::has_phrase(&lower, word)) && keeps(&query, body, &lower)
+                })?
             } else {
                 self.db.query_row(&format!("SELECT count(*) {from}"), params_from_iter(args), |r| r.get::<_, i64>(0))? as usize
             };
@@ -1665,14 +1689,7 @@ impl Index {
             if total > 0 && (if any { matched == 0 } else { matched < total }) {
                 return Ok((None, length));
             }
-            if query.category.is_some_and(|c| !c.fits(&body))
-                || query.exclude.iter().any(|x| lower.contains(x.as_str()))
-                || query.near.is_some_and(|span| !terms.is_empty() && !query::within(&lower, &terms, span))
-                || (query.has_link && !query::contains_link(&body))
-                || (query.has_email && !query::contains_email(&body))
-                || (query.has_secret && !query::contains_secret(&body))
-                || (query.has_qr && !body.contains("\nQR code: "))
-            {
+            if !keeps(query, &body, &lower) || query.near.is_some_and(|span| !terms.is_empty() && !query::within(&lower, &terms, span)) {
                 return Ok((None, length));
             }
             let share = weight.filter(|_| best_weight < 0.0).map(|w| w / best_weight);
@@ -1876,6 +1893,16 @@ impl Index {
 }
 
 /// Rough relative width of a character in a proportional font.
+/// Whether a file's text passes the exclusions and the filters that need it. `lower` is the text as it is searched.
+fn keeps(query: &Query, body: &str, lower: &str) -> bool {
+    !(query.category.is_some_and(|c| !c.fits(body))
+        || query.exclude.iter().any(|x| query::has_phrase(lower, x))
+        || (query.has_link && !query::contains_link(body))
+        || (query.has_email && !query::contains_email(body))
+        || (query.has_secret && !query::contains_secret(body))
+        || (query.has_qr && !body.contains("\nQR code: ")))
+}
+
 /// The forms a lowercase letter can take in a text or a path. SQLite's `lower` and `LIKE` only know a to z.
 fn cases(c: char) -> Vec<char> {
     let mut upper = c.to_uppercase();

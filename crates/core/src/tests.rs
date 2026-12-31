@@ -2234,3 +2234,32 @@ fn folders_and_short_words_ignore_the_case_of_accented_letters() {
         assert_eq!(count, 1, "{name}");
     }
 }
+
+#[test]
+fn word_counts_leave_out_what_the_search_leaves_out() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("link.txt"), "kettle at Https://example.com from me@example.com").unwrap();
+    fs::write(docs.join("secret.txt"), "kettle password: hunter2x").unwrap();
+    fs::write(docs.join("draft.txt"), "kettle draft, not\nfinal").unwrap();
+    fs::write(docs.join("qr.txt"), "kettle\nQR code: abc").unwrap();
+    // A receipt only by the words in it: one has too few of them.
+    fs::write(docs.join("bill.pdf"), tiny_pdf("kettle tax invoice number 4 amount paid Rs 900")).unwrap();
+    fs::write(docs.join("talk.pdf"), tiny_pdf("kettle and a bill of rights")).unwrap();
+    refresh(&mut index);
+
+    for (query, files) in [
+        ("kettle", 6),
+        ("kettle -draft", 5),
+        ("kettle -DRAFT -secret", 4),
+        ("kettle -qr", 5),
+        ("kettle -\"not final\"", 5),
+        ("kettle has:link", 1),
+        ("kettle has:email", 1),
+        ("kettle has:secret", 1),
+        ("kettle has:qr", 1),
+        ("kettle is:receipt", 1),
+    ] {
+        assert_eq!(counts(&index, query), [("kettle".to_owned(), files)], "{query}");
+        assert_eq!(index.search(query, 50).unwrap().len(), files, "{query}");
+    }
+}
