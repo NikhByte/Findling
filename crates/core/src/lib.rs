@@ -1121,11 +1121,25 @@ impl Index {
         }
         report.removed = gone.len();
 
-        // Cheap files first so search is useful at once, then screenshots before photos, newest first.
+        // Cheap files first so search is useful at once: texts, then pictures whose words are not read. Reading
+        // scans and pictures takes seconds each, screenshots before photos. Newest first.
         pending.sort_by_cached_key(|p| {
-            let photo = p.kind == Kind::Image && !extract::looks_like_screenshot(Path::new(&p.path));
-            (p.kind == Kind::Image, p.kind == Kind::Pdf, photo, -p.mtime)
+            let turn = match p.kind {
+                _ if p.partial == NAME_ONLY => 0,
+                Kind::Text => 0,
+                Kind::Image if p.partial == PICTURE_ONLY => 1,
+                Kind::Pdf => 2,
+                Kind::Image if extract::looks_like_screenshot(Path::new(&p.path)) => 3,
+                Kind::Image => 4,
+            };
+            (turn, -p.mtime)
         });
+        // Those pictures are found only by what they show, so they are looked at right away and not after all reading.
+        let clip = self.clip.clone().filter(|_| pending.iter().any(|p| p.kind == Kind::Image && p.partial == PICTURE_ONLY));
+        if let Some(clip) = &clip {
+            // Settles which model the stored vectors are from.
+            clip.embed_pending(&self.db, 0)?;
+        }
         pending.dedup_by(|a, b| a.path == b.path);
         let total = pending.len();
         let mut late: Vec<JoinHandle<()>> = Vec::new();
@@ -1174,6 +1188,12 @@ impl Index {
                 report.failed += 1;
                 report.problem.get_or_insert_with(|| format!("Could not save {}: {e}", item.path));
                 continue;
+            }
+            if let (Some(clip), Kind::Image, PICTURE_ONLY, 0) = (&clip, item.kind, item.partial, failed) {
+                let without = "SELECT id FROM files WHERE path = ?1 AND id NOT IN (SELECT id FROM image_vecs)";
+                let id: Option<i64> = self.db.prepare_cached(without)?.query_row([&item.path], |r| r.get(0)).optional()?;
+                // Should this fail, the picture is among those looked at after the reading.
+                let _ = id.map(|id| clip.embed_file(&self.db, id, &item.path));
             }
             match (failed, item.old) {
                 (FAILED_SLOW, _) => {}

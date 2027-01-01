@@ -1029,6 +1029,32 @@ fn wordless_photos_fold_only_when_nearly_the_same() {
     assert!(look(photo, &["menu"]).matches(&look(photo ^ 0b11111, &["menu"])));
 }
 
+/// Reading thousands of screenshots can take hours, and photos must be found before that is over.
+#[test]
+fn unread_photos_come_before_scans_and_are_found_by_what_they_show_at_once() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("note.txt"), "a note").unwrap();
+    fs::write(docs.join("scan.pdf"), "not really a PDF").unwrap();
+    image::RgbImage::from_pixel(64, 48, image::Rgb([220, 20, 20])).save(docs.join("IMG_1.jpg")).unwrap();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pictures");
+    index.set_clip(Some(Arc::new(Clip::load(&dir).unwrap())));
+    let mut order = Vec::new();
+    // Stopped right after the photo, as if the rest took hours.
+    index
+        .refresh(None, &mut |_, _, path, _| {
+            order.push(path.rsplit('/').next().unwrap().to_owned());
+            !path.ends_with("scan.pdf")
+        })
+        .unwrap();
+    assert_eq!(order, ["note.txt", "IMG_1.jpg", "scan.pdf"]);
+    assert_eq!(index.pictures("red", &Scope::default()).unwrap().len(), 1);
+    // The vector is not thrown away by the later look at the pictures that wait.
+    let revision = |index: &Index| index.setting("picture_revision").unwrap();
+    let before = revision(&index);
+    assert_eq!(index.embed_pictures(8).unwrap(), 0);
+    assert_eq!(revision(&index), before);
+}
+
 #[test]
 fn a_picture_too_large_to_read_gets_no_vector() {
     let (_tmp, docs, mut index) = setup();

@@ -252,21 +252,27 @@ impl Clip {
             .query_map([batch as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (id, path) in todo {
-            let vector = image::ImageReader::open(&path)
-                .and_then(|r| r.with_guessed_format())
-                .ok()
-                .and_then(|r| r.decode().ok())
-                .map(crate::extract::fit_for_reading)
-                .and_then(|image| self.embed_image(&image).ok())
-                .map(|v| crate::meaning::quantise(&v))
-                .unwrap_or_default();
-            // Only while the file is still there: it may have been removed meanwhile, and its number given away.
-            db.execute(
-                "INSERT OR REPLACE INTO image_vecs (id, vec) SELECT id, ?2 FROM files WHERE id = ?1 AND path = ?3",
-                params![id, vector, path],
-            )?;
+            self.embed_file(db, id, &path)?;
         }
         self.pending(db)
+    }
+
+    /// Gives one picture its vector, without looking for others that wait.
+    pub(crate) fn embed_file(&self, db: &Connection, id: i64, path: &str) -> Result<()> {
+        let vector = image::ImageReader::open(path)
+            .and_then(|r| r.with_guessed_format())
+            .ok()
+            .and_then(|r| r.decode().ok())
+            .map(crate::extract::fit_for_reading)
+            .and_then(|image| self.embed_image(&image).ok())
+            .map(|v| crate::meaning::quantise(&v))
+            .unwrap_or_default();
+        // Only while the file is still there: it may have been removed meanwhile, and its number given away.
+        db.execute(
+            "INSERT OR REPLACE INTO image_vecs (id, vec) SELECT id, ?2 FROM files WHERE id = ?1 AND path = ?3",
+            params![id, vector, path],
+        )?;
+        Ok(())
     }
 
     pub fn pending(&self, db: &Connection) -> Result<usize> {

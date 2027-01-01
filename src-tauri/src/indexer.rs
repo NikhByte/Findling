@@ -364,6 +364,10 @@ impl Indexer {
                         stopped.set(!go_on);
                         go_on
                     };
+                    // Photos whose words are not read are looked at as they are stored.
+                    if index.setting("pictures")?.as_deref() != Some("off") {
+                        index.set_clip(worker.clip.get().cloned());
+                    }
                     let report = if full {
                         let report = index.refresh(engine.as_ref(), &mut progress)?;
                         index.set_setting("skipped", &format!("{},{}", report.skipped_code, report.skipped_projects))?;
