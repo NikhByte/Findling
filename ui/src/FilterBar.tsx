@@ -4,7 +4,8 @@ import { dayBefore, filters, hasToken, isFilter, remove, setFilter, toggle, toke
 
 interface Props {
   query: string;
-  onChange: (query: string) => void;
+  /** `stay` leaves the keyboard where it is: an open calendar closes when it loses it. */
+  onChange: (query: string, stay?: boolean) => void;
 }
 
 const year = new Date().getFullYear();
@@ -36,10 +37,10 @@ export function FilterBar({ query, onChange }: Props) {
             ))}
             <div className="px-3 py-2 text-xs flex flex-col gap-1.5 border-t border-(--line) mt-1">
               <label className="flex items-center justify-between gap-3">From
-                <input type="date" value={after} onChange={(e) => onChange(setFilter(query, ['date', 'after'], e.target.value ? [`after:${e.target.value}`] : []))} className="button" />
+                <input type="date" value={after} onChange={(e) => onChange(setFilter(query, ['date', 'after'], e.target.value ? [`after:${e.target.value}`] : []), true)} className="button" />
               </label>
               <label className="flex items-center justify-between gap-3">To
-                <input type="date" value={until || dayBefore(before)} onChange={(e) => onChange(setFilter(query, ['date', 'before', 'until'], e.target.value ? [`until:${e.target.value}`] : []))} className="button" />
+                <input type="date" value={until || dayBefore(before)} onChange={(e) => onChange(setFilter(query, ['date', 'before', 'until'], e.target.value ? [`until:${e.target.value}`] : []), true)} className="button" />
               </label>
             </div>
           </>

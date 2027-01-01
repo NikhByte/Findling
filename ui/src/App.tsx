@@ -875,7 +875,7 @@ export default function App() {
                   <button className="pr-2 pl-1 py-0.5 cursor-pointer text-(--dim)" aria-label={`Remove saved search ${text}`} onClick={() => run('set_saved', { query: text, keep: false })}>×</button>
                 </span>
               ))}
-              <FilterBar query={query} onChange={(next) => { setQuery(next); input.current?.focus(); }} />
+              <FilterBar query={query} onChange={(next, stay) => { setQuery(next); if (!stay) input.current?.focus(); }} />
               {scope.folder && (
                 <button className="on rounded-full px-2.5 py-0.5 cursor-pointer" onClick={() => setScope({ ...scope, folder: null })}>
                   {tilde(scope.folder)} ×
