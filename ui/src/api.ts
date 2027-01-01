@@ -26,6 +26,8 @@ export interface Preview {
   page_count: number;
   match_pages: number[];
   image: string | null;
+  /** Found by its name only, so there is no picture of it. */
+  too_large: boolean;
   /** The picture's real width, when `image` is a smaller copy of it. */
   full_width: number | null;
   marks: { term: number; x: number; y: number; w: number; h: number }[];

@@ -285,6 +285,8 @@ struct Preview {
     page_count: usize,
     match_pages: Vec<usize>,
     image: Option<String>,
+    /// Found by its name only, so it is not opened to be shown either.
+    too_large: bool,
     /// The picture's real width, set only when `image` is a smaller copy of it.
     full_width: Option<u32>,
     marks: Vec<Mark>,
@@ -322,9 +324,10 @@ fn read_preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Previ
         .map(|l| LineBox { text: l.text.clone(), x: l.x0, y: l.y0, w: l.x1 - l.x0, h: l.y1 - l.y0 })
         .collect();
 
+    let large = too_large(&file.path, file.kind);
     let shown = match file.kind {
         Kind::Text => None,
-        _ if too_large(&file.path, file.kind) => None,
+        _ if large => None,
         Kind::Image => Some(preview::picture(&file.path)?),
         // A damaged or locked PDF has no picture; the window says so.
         Kind::Pdf => preview::pdf_page(&file.path, page).ok(),
@@ -361,6 +364,7 @@ fn read_preview(id: i64, terms: Vec<String>, page: Option<usize>) -> Reply<Previ
         page_count,
         match_pages,
         image: shown.as_ref().map(|s| s.url.clone()),
+        too_large: large,
         full_width: shown.and_then(|s| s.full_width),
         marks,
         boxes,
@@ -415,24 +419,33 @@ async fn word_counts(query: String, kind: Option<String>, folder: Option<String>
 /// The folder list goes through the path of every file, and the window asks for it every moment. So it is kept,
 /// with the connection that tells whether anything was saved since.
 #[derive(Default)]
-struct FolderList(Mutex<Option<(Index, i64, Vec<Folder>)>>);
+struct FolderList(Mutex<Option<KeptFolders>>);
+
+struct KeptFolders {
+    index: Index,
+    version: i64,
+    folders: Vec<Folder>,
+    /// When the index file was made: a connection to one that was deleted would answer from it for ever.
+    made: Option<std::time::SystemTime>,
+}
 
 impl FolderList {
     fn get(&self) -> Reply<Vec<Folder>> {
         let mut kept = self.0.lock().map_err(fail)?;
-        if let Some((index, version, folders)) = &*kept {
-            if index.data_version().map_err(fail)? == *version {
-                return Ok(folders.clone());
+        let made = default_db_path().ok().and_then(|db| std::fs::metadata(db).ok()?.created().ok());
+        if let Some(k) = kept.as_ref().filter(|k| k.made == made) {
+            if k.index.data_version().map_err(fail)? == k.version {
+                return Ok(k.folders.clone());
             }
         }
-        let index = match kept.take() {
-            Some((index, ..)) => index,
+        let index = match kept.take().filter(|k| k.made == made) {
+            Some(k) => k.index,
             None => open_index()?,
         };
         // Asked for before the list is made, so a change in between is noticed the next time.
         let version = index.data_version().map_err(fail)?;
         let folders = index.folders().map_err(fail)?;
-        *kept = Some((index, version, folders.clone()));
+        *kept = Some(KeptFolders { index, version, folders: folders.clone(), made });
         Ok(folders)
     }
 }

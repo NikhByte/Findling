@@ -302,7 +302,7 @@ export function PreviewPane({ preview, words, picked, onPick, onPage, onOpen, on
           </div>
         ) : preview.kind !== 'text' ? (
           <p className="text-center text-sm text-(--dim) mt-16">
-            This file cannot be shown. It may be damaged or password protected.
+            {preview.too_large ? 'This file is too large to show here. Open shows it in its own program.' : 'This file cannot be shown. It may be damaged or password protected.'}
           </p>
         ) : (
           <div className="selectable font-mono text-xs leading-6">
