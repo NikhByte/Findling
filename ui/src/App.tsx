@@ -741,7 +741,9 @@ export default function App() {
   );
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden">
+    // Clipped, not hidden: a hidden overflow can still be scrolled by bringing a result into view, and in a small
+    // window that pushed the search box out of reach.
+    <div className="h-screen flex flex-col overflow-clip">
       <header className="flex items-center gap-2 px-4 py-3 border-b border-(--line) bg-(--panel)">
         <div className="search relative flex-1 min-w-0 flex items-center gap-2">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
