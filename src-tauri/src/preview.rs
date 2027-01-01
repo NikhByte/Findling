@@ -11,7 +11,6 @@ use findling_core::extract::render_page;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{PngDecoder, PngEncoder};
 use image::codecs::webp::WebPDecoder;
-use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 
 use crate::{data_url, fail, platform, Reply};
@@ -22,8 +21,9 @@ const LONG_SIDE: f64 = 2400.0;
 const SHORT_SIDE: f64 = 1600.0;
 /// No picture is sent with more dots than this.
 const MOST_DOTS: f64 = 20_000_000.0;
-/// A file larger than this is packed again even when its size in dots is fine.
-const AS_IS_BYTES: usize = 2 * 1024 * 1024;
+/// A file up to this size is sent as it is, whatever its size in dots: the window shows it quicker than a
+/// copy could be made.
+const AS_IS_BYTES: usize = 8 * 1024 * 1024;
 const QUALITY: u8 = 88;
 /// How much is kept in memory, the oldest going first.
 const CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -109,7 +109,10 @@ fn kept(path: &Path, page: usize, dpi: u32, make: impl FnOnce() -> Reply<Kept>) 
         return Ok(found);
     }
     let made = make()?;
-    CACHE.lock().map_err(fail)?.put(key, made.clone(), CACHE_BYTES);
+    // A file sent as it is (no page, no copy made) is quick to read again, and would crowd out what is not.
+    if !matches!(&made, Kept::Shown(shown) if page == 0 && shown.full_width.is_none()) {
+        CACHE.lock().map_err(fail)?.put(key, made.clone(), CACHE_BYTES);
+    }
     Ok(made)
 }
 
@@ -177,24 +180,30 @@ fn moves(bytes: &[u8], format: ImageFormat) -> bool {
     }
 }
 
-/// The file as it is when it is small enough, otherwise a smaller or better packed copy of it.
+fn as_it_is(bytes: &[u8], format: ImageFormat) -> Shown {
+    Shown { url: data_url(format.to_mime_type(), bytes), full_width: None }
+}
+
+/// The file as it is when it is small enough, otherwise a fitted copy of it.
 fn fit(bytes: Vec<u8>) -> Reply<Shown> {
     let format = image::guess_format(&bytes).map_err(fail)?;
-    let scale = ImageReader::with_format(Cursor::new(&bytes), format)
-        .into_dimensions()
-        .map(|(w, h)| scale_for(w, h))
-        .ok();
-    if let Some(scale) = scale.filter(|&s| s < 1.0 || bytes.len() > AS_IS_BYTES) {
-        if !moves(&bytes, format) {
-            let copy = repack(&bytes, format, scale);
+    Ok(if bytes.len() > AS_IS_BYTES { fitted(&bytes, format) } else { as_it_is(&bytes, format) })
+}
+
+/// A smaller or better packed copy, or the file itself when no good copy can be made.
+fn fitted(bytes: &[u8], format: ImageFormat) -> Shown {
+    let scale = ImageReader::with_format(Cursor::new(bytes), format).into_dimensions().map(|(w, h)| scale_for(w, h));
+    if let Ok(scale) = scale {
+        if !moves(bytes, format) {
+            let copy = repack(bytes, format, scale);
             platform::release_memory();
             // A copy of the same size that is no lighter is not worth having.
             if let Some((mime, data, width)) = copy.filter(|(_, data, _)| scale < 1.0 || data.len() < bytes.len()) {
-                return Ok(Shown { url: data_url(mime, &data), full_width: Some(width) });
+                return Shown { url: data_url(mime, &data), full_width: Some(width) };
             }
         }
     }
-    Ok(Shown { url: data_url(format.to_mime_type(), &bytes), full_width: None })
+    as_it_is(bytes, format)
 }
 
 /// Decodes, shrinks and packs a picture again, turned the way the window would have shown the file. Gives the
@@ -214,7 +223,8 @@ fn repack(bytes: &[u8], format: ImageFormat, scale: f64) -> Option<(&'static str
     let real_width = if turns_sideways(orientation) { h } else { w };
     if scale < 1.0 {
         let side = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
-        picture = picture.resize_exact(side(w), side(h), FilterType::CatmullRom);
+        // The quick way: looking closer loads the file itself anyway.
+        picture = picture.thumbnail_exact(side(w), side(h));
     }
     picture.apply_orientation(orientation);
 
@@ -276,17 +286,33 @@ mod tests {
         (head.trim_start_matches("data:").to_owned(), image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap())
     }
 
+    fn copied(bytes: Vec<u8>) -> Shown {
+        fitted(&bytes, image::guess_format(&bytes).unwrap())
+    }
+
     #[test]
-    fn a_large_photo_is_fitted_and_a_small_one_is_sent_as_it_is() {
-        let large = fit(packed(&photo(4000, 3000), ImageFormat::Jpeg)).unwrap();
+    fn only_a_file_over_the_limit_is_fitted_or_kept() {
+        let path = std::env::temp_dir().join(format!("findling-limit-{}.bmp", std::process::id()));
+        // A plain bitmap takes three bytes a dot, so its size in dots sets its size on disk.
+        let show = |w: u32, h: u32| {
+            std::fs::write(&path, packed(&DynamicImage::ImageRgb8(image::RgbImage::new(w, h)), ImageFormat::Bmp)).unwrap();
+            let size = std::fs::metadata(&path).unwrap().len() as usize;
+            let shown = picture(&path).unwrap();
+            let kept = CACHE.lock().unwrap().entries.keys().any(|k| k.path == path && k.size as usize == size);
+            (size > AS_IS_BYTES, shown.full_width, kept)
+        };
+        // Wider than a fitted picture would be, but light enough.
+        assert_eq!(show(2700, 1000), (false, None, false));
+        assert_eq!(show(3000, 1000), (true, Some(3000), true));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_large_photo_is_fitted() {
+        let large = copied(packed(&photo(4000, 3000), ImageFormat::Jpeg));
         let (mime, seen) = opened(&large);
         assert_eq!((mime.as_str(), seen.width(), seen.height()), ("image/jpeg", 2400, 1800));
         assert_eq!(large.full_width, Some(4000));
-
-        let bytes = packed(&photo(800, 600), ImageFormat::Png);
-        let small = fit(bytes.clone()).unwrap();
-        assert_eq!(small.url, data_url("image/png", &bytes));
-        assert_eq!(small.full_width, None);
     }
 
     #[test]
@@ -307,7 +333,7 @@ mod tests {
         block.extend((exif.len() as u16 + 2).to_be_bytes());
         block.extend(exif);
         jpeg.splice(2..2, block);
-        let shown = fit(jpeg).unwrap();
+        let shown = copied(jpeg);
         let (_, seen) = opened(&shown);
         assert_eq!((seen.width(), seen.height()), (1600, 2400));
         assert_eq!(shown.full_width, Some(2000));
@@ -316,12 +342,12 @@ mod tests {
     #[test]
     fn transparency_is_kept_and_a_broken_file_is_sent_as_it_is() {
         let clear = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3000, 2000, image::Rgba([10, 20, 30, 40])));
-        let (mime, seen) = opened(&fit(packed(&clear, ImageFormat::Png)).unwrap());
+        let (mime, seen) = opened(&copied(packed(&clear, ImageFormat::Png)));
         assert_eq!((mime.as_str(), seen.to_rgba8().get_pixel(5, 5).0[3]), ("image/png", 40));
 
         let mut cut = packed(&photo(4000, 3000), ImageFormat::Png);
         cut.truncate(cut.len() / 2);
-        let shown = fit(cut.clone()).unwrap();
+        let shown = copied(cut.clone());
         assert_eq!(shown.url, data_url("image/png", &cut));
     }
 
@@ -329,20 +355,27 @@ mod tests {
     fn a_replaced_file_never_shows_the_old_picture() {
         let path = std::env::temp_dir().join(format!("findling-replaced-{}.bmp", std::process::id()));
         // A plain bitmap, so that every picture of one size makes a file of one size.
-        let save = |side: u32, shade: u8, modified: u64| {
-            let flat = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(side, side, image::Rgb([shade; 3])));
+        // Large enough that a copy is made and kept.
+        let save = |height: u32, shade: u8, modified: u64| {
+            let flat = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2000, height, image::Rgb([shade; 3])));
             std::fs::write(&path, packed(&flat, ImageFormat::Bmp)).unwrap();
             let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(modified);
             std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
         };
-        let seen = || opened(&picture(&path).unwrap()).1.to_rgb8().get_pixel(0, 0).0[0];
-        save(8, 10, 1000);
+        let seen = || {
+            let shown = picture(&path).unwrap();
+            assert!(shown.full_width.is_some());
+            // Packing a flat grey again may be off by one.
+            let shade = opened(&shown).1.to_rgb8().get_pixel(0, 0).0[0];
+            (shade + 5) / 10 * 10
+        };
+        save(1500, 10, 1000);
         assert_eq!(seen(), 10);
         // Same size, changed later.
-        save(8, 20, 2000);
+        save(1500, 20, 2000);
         assert_eq!(seen(), 20);
         // Another size with the old time, as an unpacked or copied file can have.
-        save(12, 30, 2000);
+        save(1600, 30, 2000);
         assert_eq!(seen(), 30);
         std::fs::remove_file(&path).unwrap();
     }
