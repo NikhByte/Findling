@@ -56,6 +56,13 @@ fn tilde(path: &Path) -> String {
     }
 }
 
+/// Starts a program and waits for its end on the side, so that it does not stay behind in the list of processes.
+fn start(command: &mut Command) {
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 impl Provider {
     fn touch(&self) {
         *self.idle.lock().unwrap() = std::time::Instant::now();
@@ -97,7 +104,7 @@ impl Provider {
         self.touch();
         let path = identifier.parse().ok().and_then(|id| open_index()?.file(id).ok()).map(|f| f.path);
         if let Some(path) = path {
-            let _ = Command::new("xdg-open").arg(path).spawn();
+            start(Command::new("xdg-open").arg(path));
         }
     }
 
@@ -106,7 +113,7 @@ impl Provider {
         self.touch();
         if let Ok(exe) = std::env::current_exe() {
             // The words go last: everything after --search is taken as text.
-            let _ = Command::new(exe).arg("--search").args(terms).spawn();
+            start(Command::new(exe).arg("--search").args(terms));
         }
     }
 }
