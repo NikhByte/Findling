@@ -104,6 +104,10 @@ pub fn flat(text: &str) -> String {
 /// Whether the text has the word, or the words of a phrase one after another with any spaces and line ends
 /// between them. Nothing is copied, so it is cheap to ask of every file that might.
 pub fn has_phrase(text: &str, phrase: &str) -> bool {
+    // The plain search is much faster for a single word.
+    if !phrase.contains(' ') {
+        return text.contains(phrase);
+    }
     let mut words = phrase.split(' ');
     let first = words.next().unwrap_or_default();
     let mut from = 0;
