@@ -47,17 +47,19 @@ const SIZES: Record<string, { thumb: string; name: string; snippet: string; pad:
 /** Loads more results as soon as the end of the list comes near. */
 function More({ onSeen }: { onSeen: () => void }) {
   const box = useRef<HTMLDivElement>(null);
+  // The newest one: this stays on screen while the words change, and an older one would load more for the old words.
+  const seen = useRef(onSeen);
+  useEffect(() => { seen.current = onSeen; });
   useEffect(() => {
     if (!box.current) return;
     const watcher = new IntersectionObserver(([entry]) => {
       if (!entry?.isIntersecting) return;
       watcher.disconnect();
-      onSeen();
+      seen.current();
     }, { rootMargin: '1500px' });
     watcher.observe(box.current);
     return () => watcher.disconnect();
-    // Once for each limit; a new one gets a new watcher.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Once for each search and limit; a new one gets a new watcher.
   }, []);
   return <div ref={box} className="p-3 text-center text-xs text-(--dim)">Loading more…</div>;
 }
@@ -697,7 +699,7 @@ export default function App() {
       <section className="flex-1" />
     );
 
-  const more = reached && <More key={limit} onSeen={() => setLimit(limit * 2)} />;
+  const more = reached && <More key={`${settled} ${limit}`} onSeen={() => setLimit(limit * 2)} />;
   const hasFilters = tokens(query).some(isFilter);
   // Results of earlier words stay on screen, faded if the new ones take longer than a moment.
   const older = shown.query !== null && shown.query !== query ? ' opacity-60 transition-opacity delay-200' : '';
