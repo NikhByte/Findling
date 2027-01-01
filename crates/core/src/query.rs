@@ -171,7 +171,8 @@ pub fn within(lower: &str, words: &[String], span: usize) -> bool {
 }
 
 pub fn parse(input: &str) -> Query {
-    parse_on(input, Local::now().date_naive())
+    // A NUL, which a paste can bring along, would end the search text early.
+    parse_on(&input.replace('\0', " "), Local::now().date_naive())
 }
 
 fn parse_on(input: &str, today: NaiveDate) -> Query {
