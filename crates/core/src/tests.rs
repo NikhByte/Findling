@@ -2263,3 +2263,38 @@ fn word_counts_leave_out_what_the_search_leaves_out() {
         assert_eq!(index.search(query, 50).unwrap().len(), files, "{query}");
     }
 }
+
+#[test]
+fn a_file_that_becomes_a_folder_and_the_reverse_leave_nothing_behind() {
+    for limited in [false, true] {
+        let (_tmp, docs, mut index) = setup();
+        let docs = docs.canonicalize().unwrap();
+        fs::write(docs.join("other.txt"), "beside\n").unwrap();
+        fs::write(docs.join("note.txt"), "gannet\n").unwrap();
+        fs::create_dir(docs.join("thing.md")).unwrap();
+        fs::write(docs.join("thing.md/inner.txt"), "puffin\n").unwrap();
+        refresh(&mut index);
+        fs::remove_file(docs.join("note.txt")).unwrap();
+        fs::create_dir(docs.join("note.txt")).unwrap();
+        fs::write(docs.join("note.txt/child.txt"), "fulmar\n").unwrap();
+        fs::remove_dir_all(docs.join("thing.md")).unwrap();
+        fs::write(docs.join("thing.md"), "razorbill\n").unwrap();
+        if limited {
+            refresh_paths(&mut index, &[docs.join("note.txt"), docs.join("thing.md")]);
+        } else {
+            refresh(&mut index);
+        }
+        assert!(names(&index, "gannet").is_empty() && names(&index, "puffin").is_empty(), "limited: {limited}");
+        assert_eq!(names(&index, "fulmar"), ["child.txt"]);
+        assert_eq!(names(&index, "razorbill"), ["thing.md"]);
+    }
+}
+
+#[test]
+fn a_nul_character_in_a_search_is_a_space() {
+    let (_tmp, docs, mut index) = setup();
+    fs::write(docs.join("a.txt"), "red gannet\n").unwrap();
+    refresh(&mut index);
+    assert_eq!(names(&index, "red\0gannet"), ["a.txt"]);
+    assert_eq!(index.word_counts("gannet\0", &Scope::default()).unwrap()[0].files, 1);
+}

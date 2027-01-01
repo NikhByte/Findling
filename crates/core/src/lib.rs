@@ -1124,7 +1124,9 @@ impl Index {
             }
             let forget = orphan
                 || ruled_out
-                || (matches!(file.try_exists(), Ok(false))
+                // A folder now has this name.
+                || file.is_dir()
+                || (is_gone(file)
                     && match &mut away {
                         Some(away) => !away.keeps(self, file)?,
                         // A limited look forgets only what is plainly deleted, and asks for a full one otherwise.
@@ -2112,6 +2114,13 @@ fn across_lines<'a>(lines: impl Iterator<Item = &'a str>, words: &[String]) -> O
     let first = words.iter().filter_map(|w| lower.find(w.as_str())).min()?;
     let start = lower[..first].chars().count().saturating_sub(30);
     Some(text.chars().skip(start).take(SNIPPET_CHARS).collect())
+}
+
+/// Whether a file is plainly not there, also because something above it is now a file and no longer a folder. Any
+/// other trouble, such as a folder that may not be opened, says nothing.
+fn is_gone(file: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(file.metadata(), Err(e) if matches!(e.kind(), NotFound | NotADirectory))
 }
 
 fn hash_of(path: &Path, kind: Kind, size: i64) -> Option<String> {
